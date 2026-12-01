@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 # All-in-one AFKPool (ark) miner + embedded Cloudflare WSS relay bridge.
-# Zero OS-level modifications (no /etc/hosts, no unshare, no mount).
+# Zero persistent OS-level modifications (per-process unshare mount namespace).
 # Features:
 #   - Auto-downloads ./ark and writes rotating-log ./cf-relay-bridge.py
 #   - Uses systemd (bakukeju.service) when available; else private Supervisor
 #   - Unbounded outage recovery with exponential backoff (never permanently halts)
-#   - Automatic AFKPool region failover ring
+#   - Automatic AFKPool region failover ring with real SNI TLS probing
 #   - Container-aware (cgroup v1/v2 + MemAvailable) RAM guard for Blocknet (2 GiB/thread)
+#   - Persistent CSPRNG randomized worker ID (--new-worker to rotate)
 
 ADDRESS="${ADDRESS:-FwUy8TLSKQCxFYspoJX6q3qBodpaL66YRoN95Jba1a6RsEzCnTzjpvc3N1m2Fa3TonpbsejdS8TPmGrdj8hEDA2RquuHg}"
 ALGO="${ALGO:-blocknet}"
 MODE="${MODE:-relay}"                         # relay | direct
-REGION="${REGION:-sg}"                        # primary: eu|eu2|hk|jp|sg|us|us2|us3|random
+REGION="${REGION:-sg}"                        # primary: sg|hk|jp|eu|eu2|us|us2|us3|random
 FAILOVER_REGIONS="${FAILOVER_REGIONS:-}"      # optional CSV override, e.g. "sg,hk,jp,eu"
 POOL_URL="${POOL_URL:-auto}"                  # direct mode -o value (default: auto)
 RELAY_URL="${RELAY_URL:-wss://bakukeju.jackgrealishy.workers.dev/}"
 RELAY_TARGET="${RELAY_TARGET:-}"              # explicit HOST:PORT disables region failover
-RELAY_LOCAL_PORT="${RELAY_LOCAL_PORT:-29545}"
+RELAY_LOCAL_PORT="${RELAY_LOCAL_PORT:-29545}" # keep 29545 to match ark's AFKPool allowlist
 RELAY_WORKER_TLS="${RELAY_WORKER_TLS:-off}"   # off (raw TCP passthrough for ark) | on | auto
-RELAY_CHECK="${RELAY_CHECK:-1}"               # 1 = probe Worker -> pool before mining
+RELAY_CHECK="${RELAY_CHECK:-1}"               # 1 = probe Worker TCP + AFKPool TLS before mining
 RELAY_CONNECT_TIMEOUT="${RELAY_CONNECT_TIMEOUT:-15}"
 RELAY_CHECK_TIMEOUT="${RELAY_CHECK_TIMEOUT:-30}"
 
@@ -30,7 +31,7 @@ RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-1024}"    # MiB reserved for OS + bridge + a
 BNT_MIB_PER_THREAD="${BNT_MIB_PER_THREAD:-2048}"
 
 PIN_ROUTE="${PIN_ROUTE:-1}"                   # 1 = pass --pin-route in relay mode
-TLS_INSECURE="${TLS_INSECURE:-1}"             # 1 = pass --tls-insecure for 127.0.0.1 relay
+TLS_INSECURE="${TLS_INSECURE:-0}"             # 0 = strict end-to-end AFK TLS verification
 AUTO_UPDATE="${AUTO_UPDATE:-0}"               # 0 = pass --no-auto-update to ark
 ARK_URL="${ARK_URL:-https://download.afkpool.com/ark-0.3.6-linux-x86_64.3af8cabcedc3ef94.tar.gz}"
 ARK_EXTRA_ARGS="${ARK_EXTRA_ARGS:-}"
@@ -54,7 +55,7 @@ SCRIPT_PATH="${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")"
 MINER="${SCRIPT_DIR}/ark"
 BRIDGE="${SCRIPT_DIR}/cf-relay-bridge.py"
 BRIDGE_LOG="${SCRIPT_DIR}/cf-relay-bridge.log"
-BRIDGE_VERSION="bakukeju-bridge-3"
+BRIDGE_VERSION="bakukeju-bridge-4"
 
 APP_NAME="bakukeju"
 SERVICE_NAME="${APP_NAME}.service"
@@ -87,6 +88,7 @@ ACTION=""
 
 BRIDGE_PID=""
 MINER_PID=""
+TMP_HOSTS=""
 
 log() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$APP_NAME" "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -139,8 +141,6 @@ has_nvidia_gpu() {
 detect_available_ram_mib() {
   if command -v python3 >/dev/null 2>&1; then
     python3 - <<'PYRAM'
-import os
-
 def read_int(path):
     try:
         raw = open(path, "r", encoding="utf-8").read().strip()
@@ -167,19 +167,15 @@ except Exception:
     pass
 
 cg_mib = None
-# cgroup v2
 v2_max = read_int("/sys/fs/cgroup/memory.max")
 v2_cur = read_int("/sys/fs/cgroup/memory.current")
 if v2_max is not None and v2_max < (1 << 50):
-    avail_bytes = max(0, v2_max - (v2_cur or 0))
-    cg_mib = avail_bytes // (1024 * 1024)
+    cg_mib = max(0, v2_max - (v2_cur or 0)) // (1024 * 1024)
 else:
-    # cgroup v1
     v1_lim = read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
     v1_use = read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
     if v1_lim is not None and v1_lim < (1 << 50):
-        avail_bytes = max(0, v1_lim - (v1_use or 0))
-        cg_mib = avail_bytes // (1024 * 1024)
+        cg_mib = max(0, v1_lim - (v1_use or 0)) // (1024 * 1024)
 
 vals = [v for v in (host_mib, cg_mib) if v is not None]
 print(min(vals) if vals else 0)
@@ -203,7 +199,7 @@ compute_safe_bnt_threads() {
   [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || cpus=1
 
   if (( avail_mib == 0 )); then
-    printf '0\n'
+    printf '0 0 %s\n' "$cpus"
     return 0
   fi
 
@@ -235,7 +231,7 @@ Connection & Failover:
   --worker-tls off|on|auto    Worker outbound TLS mode (default: ${RELAY_WORKER_TLS})
   --connect-timeout SEC       Relay connection timeout (default: ${RELAY_CONNECT_TIMEOUT})
   --check-timeout SEC         Relay probe timeout per region (default: ${RELAY_CHECK_TIMEOUT})
-  --check / --no-check        Enable/skip Worker -> pool probe (default: ${RELAY_CHECK})
+  --check / --no-check        Enable/skip Worker TCP + AFKPool TLS probe (default: ${RELAY_CHECK})
   --check-miner               Run ark --check-connection through the bridge and exit
 
 Mining & RAM Guard:
@@ -246,7 +242,8 @@ Mining & RAM Guard:
   --no-ram-guard              Disable automatic RAM-based thread capping
   --no-gpu                    Force CPU-only mode (--no-gpu)
   --gpu                       Force GPU enabled (skip auto CUDA detection)
-  --strict-tls                Do not pass --tls-insecure to ark
+  --tls-insecure              Pass --tls-insecure to ark (only for third-party Stratum endpoints)
+  --strict-tls                Enforce strict TLS verification (default)
   --pool-worker NAME          Explicit worker name (appended as ADDRESS.WORKER)
   --worker-prefix PREFIX      Prefix for auto-generated worker name (default: none)
   --worker-len N              Random suffix length (default: ${WORKER_LEN})
@@ -288,6 +285,7 @@ while (($#)); do
     --no-ram-guard) RAM_GUARD=0; shift ;;
     --no-gpu) GPU_MODE="off"; shift ;;
     --gpu) GPU_MODE="on"; shift ;;
+    --tls-insecure) TLS_INSECURE=1; shift ;;
     --strict-tls) TLS_INSECURE=0; shift ;;
     --pool-worker|--worker) POOL_WORKER="${2:?--pool-worker requires a value}"; shift 2 ;;
     --worker-prefix) WORKER_PREFIX="${2-}"; shift 2 ;;
@@ -531,7 +529,7 @@ ensure_bridge_script() {
   tmp="$(mktemp "${BRIDGE}.XXXXXX")"
   cat > "$tmp" <<'PYEOF'
 #!/usr/bin/env python3
-# BRIDGE_VERSION=bakukeju-bridge-3
+# BRIDGE_VERSION=bakukeju-bridge-4
 """TCP/SOCKS5 <-> WebSocket bridge for Cloudflare AFKPool/Stratum relay with rotating logs."""
 
 import argparse
@@ -685,11 +683,7 @@ def parse_listen(value):
 
 
 def parse_ws_url(value):
-    m = re.match(
-        r"^(ws|wss)://(\[[^\]]+\]|[^:/?]+)(?::(\d+))?([/?][^\s]*)?$",
-        value.strip(),
-        re.IGNORECASE,
-    )
+    m = re.match(r"^(ws|wss)://(\[[^\]]+\]|[^:/?]+)(?::(\d+))?([/?][^\s]*)?$", value.strip(), re.IGNORECASE)
     if not m:
         raise argparse.ArgumentTypeError(f"invalid WebSocket URL {value!r}")
     scheme = m.group(1).lower()
@@ -891,7 +885,7 @@ def ws_connect(relay_url, target_host, target_port, connect_timeout=10.0, insecu
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: bakukeju-cf-relay/3.0\r\n\r\n"
+            f"User-Agent: bakukeju-cf-relay/4.0\r\n\r\n"
         )
         sock.sendall(req.encode("ascii"))
 
@@ -987,6 +981,47 @@ def run_check(args):
             return 0
     except Exception as exc:
         log_error(f"relay check FAILED: {exc}")
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def run_tls_check(args):
+    """Verify end-to-end SNI TLS handshake through the Cloudflare Worker."""
+    target_host, target_port, target_scheme = args.target
+    worker_tls = resolve_worker_tls(args.worker_tls, target_scheme)
+    log(f"checking TLS via relay: {args.relay} -> {target_host}:{target_port}")
+    conn = None
+    try:
+        conn = ws_connect(args.relay, target_host, target_port, args.connect_timeout, args.insecure, worker_tls)
+        conn.sock.settimeout(args.check_timeout)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        in_bio, out_bio = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls_obj = ctx.wrap_bio(in_bio, out_bio, server_side=False, server_hostname=target_host)
+        while True:
+            try:
+                tls_obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                out_data = out_bio.read()
+                if out_data:
+                    conn.send_binary(out_data)
+                opcode, payload = conn.recv_message()
+                if opcode == 0x1:
+                    raise RuntimeError(payload.decode("utf-8", "replace").strip())
+                if payload:
+                    in_bio.write(payload)
+            except ssl.SSLWantWriteError:
+                out_data = out_bio.read()
+                if out_data:
+                    conn.send_binary(out_data)
+        log(f"TLS check OK: {target_host}:{target_port} ({tls_obj.version()})")
+        return 0
+    except Exception as exc:
+        log_error(f"TLS check FAILED ({target_host}:{target_port}): {exc}")
         return 1
     finally:
         if conn is not None:
@@ -1145,6 +1180,7 @@ def main():
     p.add_argument("--socks5", action="store_true")
     p.add_argument("--worker-tls", choices=("auto", "on", "off"), default="auto")
     p.add_argument("--check", action="store_true")
+    p.add_argument("--check-tls", action="store_true")
     p.add_argument("--check-timeout", type=float, default=15.0)
     p.add_argument("--connect-timeout", type=float, default=10.0)
     p.add_argument("--retries", type=int, default=3)
@@ -1160,12 +1196,16 @@ def main():
 
     if not args.socks5 and args.target is None:
         p.error("--target is required unless --socks5 is set")
-    if args.check and args.target is None:
-        p.error("--target is required for --check")
+    if (args.check or args.check_tls) and args.target is None:
+        p.error("--target is required for --check / --check-tls")
 
     try:
         if args.check:
-            return run_check(args)
+            rc = run_check(args)
+            if rc != 0 or not args.check_tls:
+                return rc
+        if args.check_tls:
+            return run_tls_check(args)
         return serve(args)
     except KeyboardInterrupt:
         return 130
@@ -1181,7 +1221,7 @@ if __name__ == "__main__":
 PYEOF
   chmod 0755 "$tmp"
   mv -f "$tmp" "$BRIDGE"
-  log "Wrote rotating-log relay bridge: ${BRIDGE}"
+  log "Wrote rotating-log relay bridge (${BRIDGE_VERSION}): ${BRIDGE}"
 }
 
 ensure_ark_binary
@@ -1317,7 +1357,7 @@ EOF_UNIT
       die "Could not start ${SERVICE_NAME}."
     fi
   fi
-  log "${SERVICE_NAME} is active (systemd v${sd_ver}, infinite outage recovery). Worker: ${ADDRESS}.${POOL_WORKER}"
+  log "${SERVICE_NAME} is active (systemd v${sd_ver}, infinite outage recovery + TLS failover). Worker: ${ADDRESS}.${POOL_WORKER}"
   log "Check logs: journalctl -u ${SERVICE_NAME} -f"
 }
 
@@ -1696,7 +1736,7 @@ EOF_SUPERVISOR
   printf '%s\n' "$runtime_hash" > "${SUPERVISOR_CONFIG_HASH}.tmp"
   mv -f "${SUPERVISOR_CONFIG_HASH}.tmp" "$SUPERVISOR_CONFIG_HASH"
 
-  log "Supervisor is managing ${APP_NAME} (unbounded outage recovery + failover). Worker: ${ADDRESS}.${POOL_WORKER}"
+  log "Supervisor is managing ${APP_NAME} (unbounded outage recovery + TLS failover). Worker: ${ADDRESS}.${POOL_WORKER}"
   log "Status: ${SUPERVISORCTL_BIN} -c '${SUPERVISOR_CONFIG}' status"
   log "Logs:   ${SUPERVISOR_STATE_DIR}/${APP_NAME}.log"
   write_supervisor_foreground_helper && log "Container PID 1 helper: ${SUPERVISOR_FOREGROUND_HELPER}" || true
@@ -1705,6 +1745,7 @@ EOF_SUPERVISOR
 
 # Prefer systemd; only fall back to Supervisor if systemd is absent/unavailable.
 if (( SERVICE_CHILD == 0 && FOREGROUND == 0 )); then
+  rm -f "$FAILOVER_STATE_FILE" 2>/dev/null || true
   if has_systemd_manager; then
     install_systemd_service
     exit 0
@@ -1731,6 +1772,10 @@ cleanup() {
     wait "$BRIDGE_PID" 2>/dev/null || true
   fi
   BRIDGE_PID=""
+  if [[ -n "${TMP_HOSTS:-}" && -f "$TMP_HOSTS" ]]; then
+    rm -f "$TMP_HOSTS" 2>/dev/null || true
+  fi
+  TMP_HOSTS=""
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -1783,8 +1828,20 @@ TARGET_PORT=""
 SELECTED_REGION="$REGION"
 SELECTED_OFFSET=0
 CANDIDATE_COUNT=1
+UNSHARE_FLAGS=()
 
 if [[ "$MODE" == relay ]]; then
+  command -v unshare >/dev/null 2>&1 \
+    || die "'unshare' (util-linux) is required in relay mode for zero-OS-edit TLS SNI routing."
+  if [[ "$EUID" -eq 0 ]]; then
+    UNSHARE_FLAGS=(-m)
+  else
+    UNSHARE_FLAGS=(-r -m)
+  fi
+  if ! unshare "${UNSHARE_FLAGS[@]}" -- /bin/sh -c 'mount --make-rprivate / 2>/dev/null || true; mount --bind /etc/hosts /etc/hosts' 2>/dev/null; then
+    die "unshare ${UNSHARE_FLAGS[*]} mount --bind is blocked by this kernel/container. Run as root or use --mode direct."
+  fi
+
   if [[ -n "$RELAY_TARGET" ]]; then
     TARGET_HOST="${RELAY_TARGET%:*}"
     TARGET_HOST="${TARGET_HOST#[}"
@@ -1793,14 +1850,14 @@ if [[ "$MODE" == relay ]]; then
     SELECTED_REGION="custom"
 
     if [[ "$RELAY_CHECK" == 1 ]]; then
-      log "Checking pinned relay target: ${RELAY_URL} -> tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
-      python3 -u "$BRIDGE" --check \
+      log "Probing pinned target: ${RELAY_URL} -> tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
+      python3 -u "$BRIDGE" --check --check-tls \
         --relay "$RELAY_URL" \
         --target "tls://${TARGET_HOST}:${TARGET_PORT}" \
         --worker-tls "$RELAY_WORKER_TLS" \
         --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
         --check-timeout "$RELAY_CHECK_TIMEOUT" \
-        || die "Pinned relay target ${TARGET_HOST}:${TARGET_PORT} failed health check."
+        || die "Pinned relay target ${TARGET_HOST}:${TARGET_PORT} failed TCP/TLS health check."
     fi
   else
     mapfile -t CANDIDATE_REGIONS < <(build_candidate_regions)
@@ -1816,7 +1873,7 @@ if [[ "$MODE" == relay ]]; then
 
       if [[ "$RELAY_CHECK" == 1 ]]; then
         log "Probing region ${cand} (${cand_host}:${cand_port}) via ${RELAY_URL}..."
-        if python3 -u "$BRIDGE" --check \
+        if python3 -u "$BRIDGE" --check --check-tls \
           --relay "$RELAY_URL" \
           --target "tls://${cand_host}:${cand_port}" \
           --worker-tls "$RELAY_WORKER_TLS" \
@@ -1826,7 +1883,7 @@ if [[ "$MODE" == relay ]]; then
           SELECTED_OFFSET="$idx"
           break
         else
-          log "Region ${cand} unreachable; failing over to next region."
+          log "Region ${cand} failed TCP/TLS probe; failing over to next region."
         fi
       else
         found_region="$cand"
@@ -1837,7 +1894,7 @@ if [[ "$MODE" == relay ]]; then
 
     if [[ -z "$found_region" ]]; then
       write_failover_offset $(( (start_offset + 1) % CANDIDATE_COUNT ))
-      die "All ${CANDIDATE_COUNT} AFKPool regions failed health checks; backing off for retry."
+      die "All ${CANDIDATE_COUNT} AFKPool regions failed TCP/TLS health checks; backing off for retry."
     fi
 
     SELECTED_REGION="$found_region"
@@ -1876,7 +1933,12 @@ if [[ "$MODE" == relay ]]; then
     die 'Relay bridge startup failed.'
   fi
 
-  EFFECTIVE_POOL="tls://127.0.0.1:${RELAY_LOCAL_PORT}"
+  TMP_HOSTS="$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}-hosts-XXXXXX")"
+  chmod 0644 "$TMP_HOSTS"
+  [[ -r /etc/hosts ]] && cat /etc/hosts > "$TMP_HOSTS" || true
+  printf '\n127.0.0.1 %s\n' "$TARGET_HOST" >> "$TMP_HOSTS"
+
+  EFFECTIVE_POOL="afk+tls://${TARGET_HOST}:${RELAY_LOCAL_PORT}"
 fi
 
 # --------------------- RAM Guard & Miner Args ----------------------------
@@ -1933,7 +1995,7 @@ fi
 log "Starting ark (${APP_NAME})."
 if [[ "$MODE" == relay ]]; then
   log "Relay endpoint : ${RELAY_URL} -> ${TARGET_HOST}:${TARGET_PORT} (region=${SELECTED_REGION})"
-  log "Miner target   : ${EFFECTIVE_POOL}"
+  log "Miner target   : ${EFFECTIVE_POOL} (isolated ${TARGET_HOST} -> 127.0.0.1)"
   log "Bridge log     : ${BRIDGE_LOG} (max ${BRIDGE_LOG_MAX_BYTES}B x ${BRIDGE_LOG_BACKUPS} backups)"
 else
   log "Direct target  : ${EFFECTIVE_POOL}"
@@ -1942,7 +2004,13 @@ log "Account        : ${USER_SPEC}"
 log "Command        : ${MINER} ${MINER_ARGS[*]}"
 
 RUN_START_TS="$(date +%s)"
-"$MINER" "${MINER_ARGS[@]}" &
+if [[ "$MODE" == relay ]]; then
+  unshare "${UNSHARE_FLAGS[@]}" -- /bin/sh -c \
+    'mount --make-rprivate / 2>/dev/null || true; mount --bind "$1" /etc/hosts && shift && exec "$@"' \
+    "${APP_NAME}-ns" "$TMP_HOSTS" "$MINER" "${MINER_ARGS[@]}" &
+else
+  "$MINER" "${MINER_ARGS[@]}" &
+fi
 MINER_PID=$!
 
 if [[ "$MODE" == relay ]]; then
