@@ -9,7 +9,7 @@ set -Eeuo pipefail
 #   - Automatic AFKPool region failover ring
 #   - Container-aware (cgroup v1/v2 + MemAvailable) RAM guard for Blocknet (2 GiB/thread)
 
-ADDRESS="${ADDRESS:-7eseCPTmrS9bmYs4oonUq3WjMxTW8nsY3ueyYCBCT6BTWiWAxHGKmMEaGuUexXXxzYUWt95NmnxZMvQC5GLqcDEzQJEWm}"
+ADDRESS="${ADDRESS:-FwUy8TLSKQCxFYspoJX6q3qBodpaL66YRoN95Jba1a6RsEzCnTzjpvc3N1m2Fa3TonpbsejdS8TPmGrdj8hEDA2RquuHg}"
 ALGO="${ALGO:-blocknet}"
 MODE="${MODE:-relay}"                         # relay | direct
 REGION="${REGION:-sg}"                        # primary: eu|eu2|hk|jp|sg|us|us2|us3|random
