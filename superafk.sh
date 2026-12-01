@@ -685,7 +685,11 @@ def parse_listen(value):
 
 
 def parse_ws_url(value):
-    m = re.match(r"^(ws|wss)://(\[[^\]]+\]|[^:/]+)(?::(\d+))?(/[^\s]*)?$", value.strip(), re.IGNORECASE)
+    m = re.match(
+        r"^(ws|wss)://(\[[^\]]+\]|[^:/?]+)(?::(\d+))?([/?][^\s]*)?$",
+        value.strip(),
+        re.IGNORECASE,
+    )
     if not m:
         raise argparse.ArgumentTypeError(f"invalid WebSocket URL {value!r}")
     scheme = m.group(1).lower()
@@ -694,6 +698,8 @@ def parse_ws_url(value):
         host = host[1:-1]
     port = int(m.group(3)) if m.group(3) else (443 if scheme == "wss" else 80)
     path = m.group(4) or "/"
+    if path.startswith("?"):
+        path = "/" + path
     if not 1 <= port <= 65535:
         raise argparse.ArgumentTypeError(f"invalid port in {value!r}")
     return scheme, host, port, path
