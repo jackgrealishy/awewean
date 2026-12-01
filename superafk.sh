@@ -18,6 +18,10 @@ RELAY_CHECK="${RELAY_CHECK:-1}"               # 1 = probe Worker -> pool before 
 RELAY_CONNECT_TIMEOUT="${RELAY_CONNECT_TIMEOUT:-15}"
 RELAY_CHECK_TIMEOUT="${RELAY_CHECK_TIMEOUT:-90}"
 
+GPU_MODE="${GPU_MODE:-auto}"                  # auto | off | on (auto adds --no-gpu if no CUDA)
+CPU_THREADS="${CPU_THREADS:-}"                # empty = ark auto (2 GiB RAM per BNT thread)
+PIN_ROUTE="${PIN_ROUTE:-1}"                   # 1 = pass --pin-route in relay mode
+AUTO_UPDATE="${AUTO_UPDATE:-0}"               # 0 = pass --no-auto-update to ark
 ARK_URL="${ARK_URL:-https://download.afkpool.com/ark-0.3.6-linux-x86_64.3af8cabcedc3ef94.tar.gz}"
 ARK_EXTRA_ARGS="${ARK_EXTRA_ARGS:-}"
 POOL_WORKER="${POOL_WORKER:-}"
@@ -30,6 +34,7 @@ if [[ -z "${BASH_SOURCE[0]:-}" || ! -f "${BASH_SOURCE[0]}" ]]; then
 fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+[[ "$SCRIPT_DIR" == "/" ]] && SCRIPT_DIR=""
 SCRIPT_PATH="${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")"
 MINER="${SCRIPT_DIR}/ark"
 BRIDGE="${SCRIPT_DIR}/cf-relay-bridge.py"
@@ -102,6 +107,16 @@ resolve_region() {
   die "Invalid --region '$req' (valid: ${VALID_REGIONS[*]} random)"
 }
 
+has_nvidia_gpu() {
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -Eq 'lib(nv)?cuda\.so'; then
+    return 0
+  fi
+  return 1
+}
+
 usage() {
   cat <<USAGE
 Usage: ./$(basename -- "$0") [options]
@@ -121,6 +136,9 @@ Connection:
 Mining:
   --address ADDRESS         Blocknet payout address
   --algo NAME               ark algorithm (default: ${ALGO})
+  --threads N               CPU worker count (2 GiB RAM each for BNT; default: auto)
+  --no-gpu                  Force CPU-only mode (--no-gpu)
+  --gpu                     Force GPU enabled (skip auto CUDA detection)
   --pool-worker NAME        Explicit worker name (appended as ADDRESS.WORKER)
   --worker-prefix PREFIX    Prefix for auto-generated worker name (default: none)
   --worker-len N            Random suffix length (default: ${WORKER_LEN})
@@ -139,16 +157,6 @@ Service & Control:
   --restart                 Restart bakukeju service
   --uninstall               Stop and remove systemd/Supervisor configs for bakukeju
   -h, --help                Show this help
-
-Systemd controls:
-  systemctl status ${SERVICE_NAME}
-  journalctl -u ${SERVICE_NAME} -f
-  systemctl stop ${SERVICE_NAME}
-
-Supervisor controls (when systemd is unavailable):
-  supervisorctl -c "${SUPERVISOR_CONFIG}" status
-  supervisorctl -c "${SUPERVISOR_CONFIG}" tail -f ${APP_NAME}
-  supervisorctl -c "${SUPERVISOR_CONFIG}" stop ${APP_NAME}
 USAGE
 }
 
@@ -165,6 +173,9 @@ while (($#)); do
     --check-timeout) RELAY_CHECK_TIMEOUT="${2:?--check-timeout requires seconds}"; shift 2 ;;
     --address) ADDRESS="${2:?--address requires a value}"; shift 2 ;;
     --algo) ALGO="${2:?--algo requires a value}"; shift 2 ;;
+    --threads|-t) CPU_THREADS="${2:?--threads requires a number}"; shift 2 ;;
+    --no-gpu) GPU_MODE="off"; shift ;;
+    --gpu) GPU_MODE="on"; shift ;;
     --pool-worker|--worker) POOL_WORKER="${2:?--pool-worker requires a value}"; shift 2 ;;
     --worker-prefix) WORKER_PREFIX="${2-}"; shift 2 ;;
     --worker-len) WORKER_LEN="${2:?--worker-len requires a number}"; shift 2 ;;
@@ -267,8 +278,12 @@ handle_control_action() {
 # ----------------------- Validation & Defaults ---------------------------
 
 case "$MODE" in relay|direct) ;; *) die "--mode must be relay or direct" ;; esac
+case "$GPU_MODE" in auto|off|on) ;; *) die "GPU_MODE must be auto, off, or on" ;; esac
 case "$RELAY_CHECK" in 0|1) ;; *) die "RELAY_CHECK must be 0 or 1" ;; esac
 case "$RELAY_WORKER_TLS" in off|on|auto) ;; *) die "--worker-tls must be off, on, or auto" ;; esac
+if [[ -n "$CPU_THREADS" ]]; then
+  [[ "$CPU_THREADS" =~ ^[0-9]+$ ]] || die "--threads must be a non-negative integer"
+fi
 [[ "$WORKER_LEN" =~ ^[1-9][0-9]*$ ]] && (( WORKER_LEN <= 32 )) || die "--worker-len must be between 1 and 32"
 [[ "$RELAY_LOCAL_PORT" =~ ^[0-9]+$ ]] && (( RELAY_LOCAL_PORT >= 1024 && RELAY_LOCAL_PORT <= 65535 )) \
   || die "Local port must be between 1024 and 65535"
@@ -282,6 +297,7 @@ if [[ -z "$RELAY_TARGET" ]]; then
   RELAY_TARGET="bnt-${REGION}.afkpool.com:29545"
 else
   RELAY_TARGET="${RELAY_TARGET#afk+tls://}"
+  RELAY_TARGET="${RELAY_TARGET#tls://}"
   RELAY_TARGET="${RELAY_TARGET#stratum+tcp://}"
   RELAY_TARGET="${RELAY_TARGET#stratum+tls://}"
 fi
@@ -294,8 +310,6 @@ if [[ "$MODE" == relay ]]; then
   [[ "$RELAY_TARGET" =~ ^(\[[^]]+\]|[^:/]+):([0-9]+)$ ]] || die "Invalid --target '$RELAY_TARGET' (expected host:port)"
 fi
 
-# Keep the automatically generated worker stable across invocations/restarts
-# unless explicitly overridden or rotated with --new-worker.
 if (( NEW_WORKER == 1 )); then
   POOL_WORKER="$(generate_random_worker "$WORKER_PREFIX" "$WORKER_LEN")"
   if mkdir -p "$SUPERVISOR_STATE_DIR" 2>/dev/null; then
@@ -333,7 +347,8 @@ ensure_ark_binary() {
   fi
   command -v tar >/dev/null 2>&1 || die "tar is required to extract ark archive"
 
-  local tmp_dir archive found found_dir so_file magic
+  local tmp_dir archive found found_dir so_file magic dest_dir
+  dest_dir="${SCRIPT_DIR:-/}"
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/${APP_NAME}-ark-XXXXXX")"
   archive="${tmp_dir}/ark.tar.gz"
   log "Downloading ark from ${ARK_URL}"
@@ -361,10 +376,9 @@ ensure_ark_binary() {
   install -m 0755 "$found" "${MINER}.tmp"
   mv -f "${MINER}.tmp" "$MINER"
 
-  # Copy any bundled shared libraries sitting alongside ark in the archive.
   found_dir="$(dirname -- "$found")"
   while IFS= read -r -d '' so_file; do
-    cp -af "$so_file" "$SCRIPT_DIR/"
+    cp -af "$so_file" "${dest_dir}/"
   done < <(find "$found_dir" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -print0 2>/dev/null)
 
   rm -rf "$tmp_dir"
@@ -945,7 +959,6 @@ PYEOF
   log "Wrote relay bridge: ${BRIDGE}"
 }
 
-# Provision artifacts before installing service or running foreground.
 ensure_ark_binary
 ensure_bridge_script
 
@@ -980,7 +993,6 @@ install_systemd_service() {
   local unit_tmp env_tmp sctl
   has_systemd_manager || die 'No system systemd manager is available; use --foreground instead.'
 
-  # Ensure any previous private Supervisor instance for bakukeju is stopped so they never collide.
   sctl="$(find_supervisorctl || true)"
   if [[ -n "$sctl" && -f "$SUPERVISOR_CONFIG" ]]; then
     "$sctl" -c "$SUPERVISOR_CONFIG" stop "$APP_NAME" >/dev/null 2>&1 || true
@@ -1002,6 +1014,10 @@ install_systemd_service() {
     printf 'RELAY_CHECK=%s\n' "$(systemd_env_quote "$RELAY_CHECK")"
     printf 'RELAY_CONNECT_TIMEOUT=%s\n' "$(systemd_env_quote "$RELAY_CONNECT_TIMEOUT")"
     printf 'RELAY_CHECK_TIMEOUT=%s\n' "$(systemd_env_quote "$RELAY_CHECK_TIMEOUT")"
+    printf 'GPU_MODE=%s\n' "$(systemd_env_quote "$GPU_MODE")"
+    printf 'CPU_THREADS=%s\n' "$(systemd_env_quote "$CPU_THREADS")"
+    printf 'PIN_ROUTE=%s\n' "$(systemd_env_quote "$PIN_ROUTE")"
+    printf 'AUTO_UPDATE=%s\n' "$(systemd_env_quote "$AUTO_UPDATE")"
     printf 'ARK_URL=%s\n' "$(systemd_env_quote "$ARK_URL")"
     printf 'ARK_EXTRA_ARGS=%s\n' "$(systemd_env_quote "$ARK_EXTRA_ARGS")"
     printf 'POOL_WORKER=%s\n' "$(systemd_env_quote "$POOL_WORKER")"
@@ -1018,7 +1034,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=root
-WorkingDirectory=$(systemd_path_value "$SCRIPT_DIR")
+WorkingDirectory=$(systemd_path_value "${SCRIPT_DIR:-/}")
 EnvironmentFile=${SERVICE_ENV}
 Environment=LANG=C
 Environment=LC_ALL=C
@@ -1337,7 +1353,8 @@ supervisor_runtime_fingerprint() {
   printf '%s\0' \
     "$ADDRESS" "$ALGO" "$MODE" "$REGION" "$POOL_URL" "$RELAY_URL" \
     "$RELAY_TARGET" "$RELAY_LOCAL_PORT" "$RELAY_WORKER_TLS" "$RELAY_CHECK" \
-    "$RELAY_CONNECT_TIMEOUT" "$RELAY_CHECK_TIMEOUT" "$ARK_URL" \
+    "$RELAY_CONNECT_TIMEOUT" "$RELAY_CHECK_TIMEOUT" "$GPU_MODE" \
+    "$CPU_THREADS" "$PIN_ROUTE" "$AUTO_UPDATE" "$ARK_URL" \
     "$ARK_EXTRA_ARGS" "$POOL_WORKER" "$SUPERVISOR_MAX_STARTS" \
     "$SUPERVISOR_START_WINDOW" "$launcher_hash" | sha256sum | awk '{print $1}'
 }
@@ -1372,7 +1389,7 @@ serverurl=unix://$(supervisor_conf_path "$SUPERVISOR_SOCKET")
 
 [program:${APP_NAME}]
 command=/bin/bash $(supervisor_command_quote "$SUPERVISOR_RUNNER")
-directory=$(supervisor_conf_path "$SCRIPT_DIR")
+directory=$(supervisor_conf_path "${SCRIPT_DIR:-/}")
 autostart=true
 autorestart=unexpected
 exitcodes=0
@@ -1389,7 +1406,7 @@ stderr_logfile=$(supervisor_conf_path "${SUPERVISOR_STATE_DIR}/${APP_NAME}-error
 stderr_logfile_maxbytes=10MB
 stderr_logfile_backups=3
 redirect_stderr=false
-environment=ADDRESS=$(supervisor_env_quote "$ADDRESS"),ALGO=$(supervisor_env_quote "$ALGO"),MODE=$(supervisor_env_quote "$MODE"),REGION=$(supervisor_env_quote "$REGION"),POOL_URL=$(supervisor_env_quote "$POOL_URL"),RELAY_URL=$(supervisor_env_quote "$RELAY_URL"),RELAY_TARGET=$(supervisor_env_quote "$RELAY_TARGET"),RELAY_LOCAL_PORT=$(supervisor_env_quote "$RELAY_LOCAL_PORT"),RELAY_WORKER_TLS=$(supervisor_env_quote "$RELAY_WORKER_TLS"),RELAY_CHECK=$(supervisor_env_quote "$RELAY_CHECK"),RELAY_CONNECT_TIMEOUT=$(supervisor_env_quote "$RELAY_CONNECT_TIMEOUT"),RELAY_CHECK_TIMEOUT=$(supervisor_env_quote "$RELAY_CHECK_TIMEOUT"),ARK_URL=$(supervisor_env_quote "$ARK_URL"),ARK_EXTRA_ARGS=$(supervisor_env_quote "$ARK_EXTRA_ARGS"),POOL_WORKER=$(supervisor_env_quote "$POOL_WORKER")
+environment=ADDRESS=$(supervisor_env_quote "$ADDRESS"),ALGO=$(supervisor_env_quote "$ALGO"),MODE=$(supervisor_env_quote "$MODE"),REGION=$(supervisor_env_quote "$REGION"),POOL_URL=$(supervisor_env_quote "$POOL_URL"),RELAY_URL=$(supervisor_env_quote "$RELAY_URL"),RELAY_TARGET=$(supervisor_env_quote "$RELAY_TARGET"),RELAY_LOCAL_PORT=$(supervisor_env_quote "$RELAY_LOCAL_PORT"),RELAY_WORKER_TLS=$(supervisor_env_quote "$RELAY_WORKER_TLS"),RELAY_CHECK=$(supervisor_env_quote "$RELAY_CHECK"),RELAY_CONNECT_TIMEOUT=$(supervisor_env_quote "$RELAY_CONNECT_TIMEOUT"),RELAY_CHECK_TIMEOUT=$(supervisor_env_quote "$RELAY_CHECK_TIMEOUT"),GPU_MODE=$(supervisor_env_quote "$GPU_MODE"),CPU_THREADS=$(supervisor_env_quote "$CPU_THREADS"),PIN_ROUTE=$(supervisor_env_quote "$PIN_ROUTE"),AUTO_UPDATE=$(supervisor_env_quote "$AUTO_UPDATE"),ARK_URL=$(supervisor_env_quote "$ARK_URL"),ARK_EXTRA_ARGS=$(supervisor_env_quote "$ARK_EXTRA_ARGS"),POOL_WORKER=$(supervisor_env_quote "$POOL_WORKER")
 EOF_SUPERVISOR
 
   if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" pid >/dev/null 2>&1; then
@@ -1525,10 +1542,10 @@ if [[ "$MODE" == relay ]]; then
   fi
 
   if [[ "$RELAY_CHECK" == 1 ]]; then
-    log "Checking relay path: ${RELAY_URL} -> afk+tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
+    log "Checking relay path: ${RELAY_URL} -> tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
     python3 -u "$BRIDGE" --check \
       --relay "$RELAY_URL" \
-      --target "afk+tls://${TARGET_HOST}:${TARGET_PORT}" \
+      --target "tls://${TARGET_HOST}:${TARGET_PORT}" \
       --worker-tls "$RELAY_WORKER_TLS" \
       --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
       --check-timeout "$RELAY_CHECK_TIMEOUT" \
@@ -1540,7 +1557,7 @@ if [[ "$MODE" == relay ]]; then
   python3 -u "$BRIDGE" \
     --listen "127.0.0.1:${RELAY_LOCAL_PORT}" \
     --relay "$RELAY_URL" \
-    --target "afk+tls://${TARGET_HOST}:${TARGET_PORT}" \
+    --target "tls://${TARGET_HOST}:${TARGET_PORT}" \
     --worker-tls "$RELAY_WORKER_TLS" \
     --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
     >> "$BRIDGE_LOG" 2>&1 &
@@ -1563,13 +1580,12 @@ if [[ "$MODE" == relay ]]; then
     die 'Relay bridge startup failed.'
   fi
 
-  # Build disposable hosts file scoped exclusively to ark's mount namespace.
   TMP_HOSTS="$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}-hosts-XXXXXX")"
   chmod 0644 "$TMP_HOSTS"
   [[ -r /etc/hosts ]] && cat /etc/hosts > "$TMP_HOSTS" || true
   printf '\n127.0.0.1 %s\n' "$TARGET_HOST" >> "$TMP_HOSTS"
 
-  EFFECTIVE_POOL="afk+tls://${TARGET_HOST}:${RELAY_LOCAL_PORT}"
+  EFFECTIVE_POOL="tls://${TARGET_HOST}:${RELAY_LOCAL_PORT}"
 fi
 
 USER_SPEC="${ADDRESS}.${POOL_WORKER}"
@@ -1578,6 +1594,23 @@ MINER_ARGS=(
   -o "$EFFECTIVE_POOL"
   -u "$USER_SPEC"
 )
+
+if [[ "$MODE" == relay && "$PIN_ROUTE" == 1 ]]; then
+  MINER_ARGS+=(--pin-route)
+fi
+
+if [[ "$GPU_MODE" == off ]]; then
+  MINER_ARGS+=(--no-gpu)
+elif [[ "$GPU_MODE" == auto ]]; then
+  if ! has_nvidia_gpu; then
+    log 'No NVIDIA GPU/libcuda detected; enabling --no-gpu (CPU mining).'
+    MINER_ARGS+=(--no-gpu)
+  fi
+fi
+
+[[ -n "$CPU_THREADS" ]] && MINER_ARGS+=(-t "$CPU_THREADS")
+[[ "$AUTO_UPDATE" == 0 ]] && MINER_ARGS+=(--no-auto-update)
+
 if [[ -n "$ARK_EXTRA_ARGS" ]]; then
   read -r -a EXTRA_ARR <<< "$ARK_EXTRA_ARGS"
   MINER_ARGS+=("${EXTRA_ARR[@]}")
@@ -1604,7 +1637,6 @@ else
   MINER_PID=$!
 fi
 
-# Supervise both bridge and miner in relay mode so either failure triggers a clean restart.
 if [[ "$MODE" == relay ]]; then
   while kill -0 "$MINER_PID" 2>/dev/null; do
     if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
