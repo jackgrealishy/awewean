@@ -2,24 +2,33 @@
 set -Eeuo pipefail
 # All-in-one AFKPool (ark) miner + embedded Cloudflare WSS relay bridge.
 # Zero OS-level modifications (no /etc/hosts, no unshare, no mount).
-# Auto-downloads ./ark and writes ./cf-relay-bridge.py beside this script.
-# Uses systemd (bakukeju.service) when available; otherwise private Supervisor.
+# Features:
+#   - Auto-downloads ./ark and writes rotating-log ./cf-relay-bridge.py
+#   - Uses systemd (bakukeju.service) when available; else private Supervisor
+#   - Unbounded outage recovery with exponential backoff (never permanently halts)
+#   - Automatic AFKPool region failover ring
+#   - Container-aware (cgroup v1/v2 + MemAvailable) RAM guard for Blocknet (2 GiB/thread)
 
 ADDRESS="${ADDRESS:-7eseCPTmrS9bmYs4oonUq3WjMxTW8nsY3ueyYCBCT6BTWiWAxHGKmMEaGuUexXXxzYUWt95NmnxZMvQC5GLqcDEzQJEWm}"
 ALGO="${ALGO:-blocknet}"
 MODE="${MODE:-relay}"                         # relay | direct
-REGION="${REGION:-sg}"                        # eu|eu2|hk|jp|sg|us|us2|us3|random
+REGION="${REGION:-sg}"                        # primary: eu|eu2|hk|jp|sg|us|us2|us3|random
+FAILOVER_REGIONS="${FAILOVER_REGIONS:-}"      # optional CSV override, e.g. "sg,hk,jp,eu"
 POOL_URL="${POOL_URL:-auto}"                  # direct mode -o value (default: auto)
 RELAY_URL="${RELAY_URL:-wss://bakukeju.jackgrealishy.workers.dev}"
-RELAY_TARGET="${RELAY_TARGET:-}"              # empty = auto bnt-<region>.afkpool.com:29545
+RELAY_TARGET="${RELAY_TARGET:-}"              # explicit HOST:PORT disables region failover
 RELAY_LOCAL_PORT="${RELAY_LOCAL_PORT:-29545}"
 RELAY_WORKER_TLS="${RELAY_WORKER_TLS:-off}"   # off (raw TCP passthrough for ark) | on | auto
 RELAY_CHECK="${RELAY_CHECK:-1}"               # 1 = probe Worker -> pool before mining
 RELAY_CONNECT_TIMEOUT="${RELAY_CONNECT_TIMEOUT:-15}"
-RELAY_CHECK_TIMEOUT="${RELAY_CHECK_TIMEOUT:-90}"
+RELAY_CHECK_TIMEOUT="${RELAY_CHECK_TIMEOUT:-30}"
 
 GPU_MODE="${GPU_MODE:-auto}"                  # auto | off | on (auto adds --no-gpu if no CUDA)
-CPU_THREADS="${CPU_THREADS:-}"                # empty = ark auto (2 GiB RAM per BNT thread)
+CPU_THREADS="${CPU_THREADS:-}"                # empty = RAM-guarded auto thread sizing
+RAM_GUARD="${RAM_GUARD:-1}"                   # 1 = cap BNT CPU threads by available RAM
+RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-1024}"    # MiB reserved for OS + bridge + ark overhead
+BNT_MIB_PER_THREAD="${BNT_MIB_PER_THREAD:-2048}"
+
 PIN_ROUTE="${PIN_ROUTE:-1}"                   # 1 = pass --pin-route in relay mode
 TLS_INSECURE="${TLS_INSECURE:-1}"             # 1 = pass --tls-insecure for 127.0.0.1 relay
 AUTO_UPDATE="${AUTO_UPDATE:-0}"               # 0 = pass --no-auto-update to ark
@@ -28,6 +37,11 @@ ARK_EXTRA_ARGS="${ARK_EXTRA_ARGS:-}"
 POOL_WORKER="${POOL_WORKER:-}"
 WORKER_PREFIX="${WORKER_PREFIX:-}"            # optional prefix, e.g. bkj
 WORKER_LEN="${WORKER_LEN:-8}"                 # random lowercase [a-z0-9] length
+
+BRIDGE_LOG_MAX_BYTES="${BRIDGE_LOG_MAX_BYTES:-5242880}" # 5 MiB per file
+BRIDGE_LOG_BACKUPS="${BRIDGE_LOG_BACKUPS:-3}"           # 3 rotated backups (~20 MiB max)
+HEALTHY_RUN_SECS="${HEALTHY_RUN_SECS:-120}"             # reset backoff/failover after N healthy secs
+SUPERVISOR_MAX_BACKOFF="${SUPERVISOR_MAX_BACKOFF:-60}"  # max retry delay (seconds) in Supervisor
 
 if [[ -z "${BASH_SOURCE[0]:-}" || ! -f "${BASH_SOURCE[0]}" ]]; then
   printf 'ERROR: Save this script to disk first (do not pipe via curl | bash), then run it.\n' >&2
@@ -40,7 +54,7 @@ SCRIPT_PATH="${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")"
 MINER="${SCRIPT_DIR}/ark"
 BRIDGE="${SCRIPT_DIR}/cf-relay-bridge.py"
 BRIDGE_LOG="${SCRIPT_DIR}/cf-relay-bridge.log"
-BRIDGE_VERSION="bakukeju-bridge-2"
+BRIDGE_VERSION="bakukeju-bridge-3"
 
 APP_NAME="bakukeju"
 SERVICE_NAME="${APP_NAME}.service"
@@ -48,7 +62,6 @@ SYSTEMD_UNIT_DIR="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 SERVICE_FILE="${SYSTEMD_UNIT_DIR}/${SERVICE_NAME}"
 SERVICE_ENV="${SERVICE_ENV:-/etc/default/${APP_NAME}}"
 
-# Private Supervisor state dir (used only when systemd is unavailable).
 SUPERVISOR_STATE_DIR="${SUPERVISOR_STATE_DIR:-${HOME:-/tmp}/.${APP_NAME}-supervisor}"
 SUPERVISOR_CONFIG="${SUPERVISOR_CONFIG:-${SUPERVISOR_STATE_DIR}/supervisord.conf}"
 SUPERVISOR_SOCKET="${SUPERVISOR_SOCKET:-${SUPERVISOR_STATE_DIR}/supervisor.sock}"
@@ -58,12 +71,11 @@ SUPERVISOR_RUNNER="${SUPERVISOR_RUNNER:-${SUPERVISOR_STATE_DIR}/${APP_NAME}-supe
 SUPERVISOR_BOOT_HELPER="${SUPERVISOR_BOOT_HELPER:-${SUPERVISOR_STATE_DIR}/start-supervisor.sh}"
 SUPERVISOR_FOREGROUND_HELPER="${SUPERVISOR_FOREGROUND_HELPER:-${SUPERVISOR_STATE_DIR}/run-supervisor-foreground.sh}"
 SUPERVISOR_CONFIG_HASH="${SUPERVISOR_CONFIG_HASH:-${SUPERVISOR_STATE_DIR}/runtime-config.sha256}"
-SUPERVISOR_MAX_STARTS="${SUPERVISOR_MAX_STARTS:-5}"
-SUPERVISOR_START_WINDOW="${SUPERVISOR_START_WINDOW:-300}"
+FAILOVER_STATE_FILE="${SUPERVISOR_STATE_DIR}/failover-offset"
 SUPERVISORD_BIN="${SUPERVISORD_BIN:-}"
 SUPERVISORCTL_BIN="${SUPERVISORCTL_BIN:-}"
 
-VALID_REGIONS=("eu" "eu2" "hk" "jp" "sg" "us" "us2" "us3")
+VALID_REGIONS=("sg" "hk" "jp" "eu" "eu2" "us" "us2" "us3")
 
 SERVICE_CHILD=0
 FOREGROUND=0
@@ -91,8 +103,16 @@ generate_random_worker() {
   printf '%s%s' "$clean_prefix" "$raw"
 }
 
+is_valid_region() {
+  local req="$1" r
+  for r in "${VALID_REGIONS[@]}"; do
+    [[ "$r" == "$req" ]] && return 0
+  done
+  return 1
+}
+
 resolve_region() {
-  local req="$1" idx r
+  local req="$1" idx
   if [[ "$req" == "random" ]]; then
     if command -v python3 >/dev/null 2>&1; then
       idx="$(python3 -c 'import secrets, sys; print(secrets.randbelow(int(sys.argv[1])))' "${#VALID_REGIONS[@]}")"
@@ -102,9 +122,7 @@ resolve_region() {
     printf '%s' "${VALID_REGIONS[$idx]}"
     return 0
   fi
-  for r in "${VALID_REGIONS[@]}"; do
-    [[ "$r" == "$req" ]] && { printf '%s' "$r"; return 0; }
-  done
+  is_valid_region "$req" && { printf '%s' "$req"; return 0; }
   die "Invalid --region '$req' (valid: ${VALID_REGIONS[*]} random)"
 }
 
@@ -118,48 +136,135 @@ has_nvidia_gpu() {
   return 1
 }
 
+detect_available_ram_mib() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PYRAM'
+import os
+
+def read_int(path):
+    try:
+        raw = open(path, "r", encoding="utf-8").read().strip()
+        if raw == "max":
+            return None
+        return int(raw)
+    except Exception:
+        return None
+
+host_mib = None
+try:
+    info = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                parts = v.strip().split()
+                if parts and parts[0].isdigit():
+                    info[k] = int(parts[0])
+    kb = info.get("MemAvailable") or info.get("MemTotal")
+    if kb:
+        host_mib = kb // 1024
+except Exception:
+    pass
+
+cg_mib = None
+# cgroup v2
+v2_max = read_int("/sys/fs/cgroup/memory.max")
+v2_cur = read_int("/sys/fs/cgroup/memory.current")
+if v2_max is not None and v2_max < (1 << 50):
+    avail_bytes = max(0, v2_max - (v2_cur or 0))
+    cg_mib = avail_bytes // (1024 * 1024)
+else:
+    # cgroup v1
+    v1_lim = read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    v1_use = read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if v1_lim is not None and v1_lim < (1 << 50):
+        avail_bytes = max(0, v1_lim - (v1_use or 0))
+        cg_mib = avail_bytes // (1024 * 1024)
+
+vals = [v for v in (host_mib, cg_mib) if v is not None]
+print(min(vals) if vals else 0)
+PYRAM
+    return 0
+  fi
+
+  local kb
+  kb="$(awk '/^MemAvailable:/ {print $2; found=1; exit} END {if (!found) print 0}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$kb" -eq 0 ]]; then
+    kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+  fi
+  printf '%s\n' $(( kb / 1024 ))
+}
+
+compute_safe_bnt_threads() {
+  local avail_mib cpus usable_mib by_ram safe
+  avail_mib="$(detect_available_ram_mib)"
+  cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+  [[ "$avail_mib" =~ ^[0-9]+$ ]] || avail_mib=0
+  [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || cpus=1
+
+  if (( avail_mib == 0 )); then
+    printf '0\n'
+    return 0
+  fi
+
+  usable_mib=$(( avail_mib - RAM_RESERVE_MIB ))
+  if (( usable_mib < BNT_MIB_PER_THREAD )); then
+    by_ram=1
+  else
+    by_ram=$(( usable_mib / BNT_MIB_PER_THREAD ))
+  fi
+
+  safe="$by_ram"
+  (( safe > cpus )) && safe="$cpus"
+  (( safe < 1 )) && safe=1
+  printf '%s %s %s\n' "$safe" "$avail_mib" "$cpus"
+}
+
 usage() {
   cat <<USAGE
 Usage: ./$(basename -- "$0") [options]
 
-Connection:
-  --mode relay|direct       Connection mode (default: ${MODE})
-  --relay URL               Cloudflare Worker WSS URL (default: ${RELAY_URL})
-  --region REGION           AFKPool region: eu|eu2|hk|jp|sg|us|us2|us3|random (default: ${REGION})
-  --target HOST:PORT        Override pool behind relay (default: bnt-<region>.afkpool.com:29545)
-  --pool URL                Direct mode -o value (default: ${POOL_URL})
-  --local-port PORT         Local relay listener port (default: ${RELAY_LOCAL_PORT})
-  --worker-tls off|on|auto  Worker outbound TLS mode (default: ${RELAY_WORKER_TLS})
-  --connect-timeout SEC     Relay connection timeout (default: ${RELAY_CONNECT_TIMEOUT})
-  --check-timeout SEC       Relay probe timeout (default: ${RELAY_CHECK_TIMEOUT})
-  --check / --no-check      Enable/skip Worker -> pool probe (default: ${RELAY_CHECK})
-  --check-miner             Run ark --check-connection through the bridge and exit
+Connection & Failover:
+  --mode relay|direct         Connection mode (default: ${MODE})
+  --relay URL                 Cloudflare Worker WSS URL (default: ${RELAY_URL})
+  --region REGION             Primary region: ${VALID_REGIONS[*]} random (default: ${REGION})
+  --failover-regions CSV      Custom failover order, e.g. "sg,hk,jp,eu"
+  --target HOST:PORT          Pin a single target behind relay (disables region failover)
+  --pool URL                  Direct mode -o value (default: ${POOL_URL})
+  --local-port PORT           Local relay listener port (default: ${RELAY_LOCAL_PORT})
+  --worker-tls off|on|auto    Worker outbound TLS mode (default: ${RELAY_WORKER_TLS})
+  --connect-timeout SEC       Relay connection timeout (default: ${RELAY_CONNECT_TIMEOUT})
+  --check-timeout SEC         Relay probe timeout per region (default: ${RELAY_CHECK_TIMEOUT})
+  --check / --no-check        Enable/skip Worker -> pool probe (default: ${RELAY_CHECK})
+  --check-miner               Run ark --check-connection through the bridge and exit
 
-Mining:
-  --address ADDRESS         Blocknet payout address
-  --algo NAME               ark algorithm (default: ${ALGO})
-  --threads N               CPU worker count (2 GiB RAM each for BNT; default: auto)
-  --no-gpu                  Force CPU-only mode (--no-gpu)
-  --gpu                     Force GPU enabled (skip auto CUDA detection)
-  --strict-tls              Do not pass --tls-insecure to ark
-  --pool-worker NAME        Explicit worker name (appended as ADDRESS.WORKER)
-  --worker-prefix PREFIX    Prefix for auto-generated worker name (default: none)
-  --worker-len N            Random suffix length (default: ${WORKER_LEN})
-  --new-worker              Generate and persist a fresh random worker name
-  --ark-url URL             Override ark tarball URL
-  --ark-args "..."          Extra arguments passed to ./ark
-  --update-miner            Force re-download of ./ark
-  --keep-bridge             Do not overwrite existing ./cf-relay-bridge.py
+Mining & RAM Guard:
+  --address ADDRESS           Blocknet payout address
+  --algo NAME                 ark algorithm (default: ${ALGO})
+  --threads N                 Fixed CPU worker count (overrides RAM guard auto-sizing)
+  --ram-reserve-mib N         RAM headroom in MiB reserved by RAM guard (default: ${RAM_RESERVE_MIB})
+  --no-ram-guard              Disable automatic RAM-based thread capping
+  --no-gpu                    Force CPU-only mode (--no-gpu)
+  --gpu                       Force GPU enabled (skip auto CUDA detection)
+  --strict-tls                Do not pass --tls-insecure to ark
+  --pool-worker NAME          Explicit worker name (appended as ADDRESS.WORKER)
+  --worker-prefix PREFIX      Prefix for auto-generated worker name (default: none)
+  --worker-len N              Random suffix length (default: ${WORKER_LEN})
+  --new-worker                Generate and persist a fresh random worker name
+  --ark-url URL               Override ark tarball URL
+  --ark-args "..."            Extra arguments passed to ./ark
+  --update-miner              Force re-download of ./ark
+  --keep-bridge               Do not overwrite existing ./cf-relay-bridge.py
 
 Service & Control:
-  Default                   Use systemd if available; otherwise private Supervisor.
-  --foreground              Run directly without installing/using a service manager.
-  --status                  Show active bakukeju service status (systemd or Supervisor)
-  --logs                    Follow bakukeju logs
-  --stop                    Stop bakukeju service
-  --restart                 Restart bakukeju service
-  --uninstall               Stop and remove systemd/Supervisor configs for bakukeju
-  -h, --help                Show this help
+  Default                     Use systemd if available; otherwise private Supervisor.
+  --foreground                Run directly without installing/using a service manager.
+  --status                    Show active bakukeju service status
+  --logs                      Follow bakukeju logs
+  --stop                      Stop bakukeju service
+  --restart                   Restart bakukeju service
+  --uninstall                 Stop and remove systemd/Supervisor configs for bakukeju
+  -h, --help                  Show this help
 USAGE
 }
 
@@ -168,6 +273,7 @@ while (($#)); do
     --mode) MODE="${2:?--mode requires a value}"; shift 2 ;;
     --relay) RELAY_URL="${2:?--relay requires a URL}"; shift 2 ;;
     --region) REGION="${2:?--region requires a value}"; shift 2 ;;
+    --failover-regions) FAILOVER_REGIONS="${2:?--failover-regions requires CSV}"; shift 2 ;;
     --target) RELAY_TARGET="${2:?--target requires HOST:PORT}"; shift 2 ;;
     --pool) POOL_URL="${2:?--pool requires a value}"; shift 2 ;;
     --local-port) RELAY_LOCAL_PORT="${2:?--local-port requires a port}"; shift 2 ;;
@@ -178,6 +284,8 @@ while (($#)); do
     --address) ADDRESS="${2:?--address requires a value}"; shift 2 ;;
     --algo) ALGO="${2:?--algo requires a value}"; shift 2 ;;
     --threads|-t) CPU_THREADS="${2:?--threads requires a number}"; shift 2 ;;
+    --ram-reserve-mib) RAM_RESERVE_MIB="${2:?--ram-reserve-mib requires MiB}"; shift 2 ;;
+    --no-ram-guard) RAM_GUARD=0; shift ;;
     --no-gpu) GPU_MODE="off"; shift ;;
     --gpu) GPU_MODE="on"; shift ;;
     --strict-tls) TLS_INSECURE=0; shift ;;
@@ -206,6 +314,10 @@ done
 has_systemd_manager() {
   [[ "$EUID" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 \
     && systemctl show-environment >/dev/null 2>&1
+}
+
+systemd_major_version() {
+  systemctl --version 2>/dev/null | awk 'NR==1 {print $2}' | grep -Eo '^[0-9]+' || echo 0
 }
 
 find_supervisorctl() {
@@ -286,10 +398,17 @@ case "$MODE" in relay|direct) ;; *) die "--mode must be relay or direct" ;; esac
 case "$GPU_MODE" in auto|off|on) ;; *) die "GPU_MODE must be auto, off, or on" ;; esac
 case "$RELAY_CHECK" in 0|1) ;; *) die "RELAY_CHECK must be 0 or 1" ;; esac
 case "$TLS_INSECURE" in 0|1) ;; *) die "TLS_INSECURE must be 0 or 1" ;; esac
+case "$RAM_GUARD" in 0|1) ;; *) die "RAM_GUARD must be 0 or 1" ;; esac
 case "$RELAY_WORKER_TLS" in off|on|auto) ;; *) die "--worker-tls must be off, on, or auto" ;; esac
 if [[ -n "$CPU_THREADS" ]]; then
   [[ "$CPU_THREADS" =~ ^[0-9]+$ ]] || die "--threads must be a non-negative integer"
 fi
+[[ "$RAM_RESERVE_MIB" =~ ^[0-9]+$ ]] || die "--ram-reserve-mib must be a non-negative integer"
+[[ "$BNT_MIB_PER_THREAD" =~ ^[1-9][0-9]*$ ]] || die "BNT_MIB_PER_THREAD must be positive"
+[[ "$BRIDGE_LOG_MAX_BYTES" =~ ^[1-9][0-9]*$ ]] || die "BRIDGE_LOG_MAX_BYTES must be positive"
+[[ "$BRIDGE_LOG_BACKUPS" =~ ^[0-9]+$ ]] || die "BRIDGE_LOG_BACKUPS must be non-negative"
+[[ "$HEALTHY_RUN_SECS" =~ ^[1-9][0-9]*$ ]] || die "HEALTHY_RUN_SECS must be positive"
+[[ "$SUPERVISOR_MAX_BACKOFF" =~ ^[1-9][0-9]*$ ]] || die "SUPERVISOR_MAX_BACKOFF must be positive"
 [[ "$WORKER_LEN" =~ ^[1-9][0-9]*$ ]] && (( WORKER_LEN <= 32 )) || die "--worker-len must be between 1 and 32"
 [[ "$RELAY_LOCAL_PORT" =~ ^[0-9]+$ ]] && (( RELAY_LOCAL_PORT >= 1024 && RELAY_LOCAL_PORT <= 65535 )) \
   || die "Local port must be between 1024 and 65535"
@@ -299,9 +418,16 @@ fi
 [[ -n "$ALGO" ]] || die "Algorithm cannot be empty"
 
 REGION="$(resolve_region "$REGION")"
-if [[ -z "$RELAY_TARGET" ]]; then
-  RELAY_TARGET="bnt-${REGION}.afkpool.com:29545"
-else
+
+if [[ -n "$FAILOVER_REGIONS" ]]; then
+  IFS=',' read -r -a _check_regions <<< "$FAILOVER_REGIONS"
+  for _r in "${_check_regions[@]}"; do
+    _r="${_r//[[:space:]]/}"
+    [[ -n "$_r" ]] && is_valid_region "$_r" || die "Invalid region '$_r' in --failover-regions"
+  done
+fi
+
+if [[ -n "$RELAY_TARGET" ]]; then
   RELAY_TARGET="${RELAY_TARGET#afk+tls://}"
   RELAY_TARGET="${RELAY_TARGET#tls://}"
   RELAY_TARGET="${RELAY_TARGET#stratum+tcp://}"
@@ -311,7 +437,9 @@ fi
 if [[ "$MODE" == relay ]]; then
   [[ -n "$RELAY_URL" ]] || die "RELAY_URL cannot be empty in relay mode."
   [[ "$RELAY_URL" == ws://* || "$RELAY_URL" == wss://* ]] || die "Relay URL must start with ws:// or wss://"
-  [[ "$RELAY_TARGET" =~ ^(\[[^]]+\]|[^:/]+):([0-9]+)$ ]] || die "Invalid --target '$RELAY_TARGET' (expected host:port)"
+  if [[ -n "$RELAY_TARGET" ]]; then
+    [[ "$RELAY_TARGET" =~ ^(\[[^]]+\]|[^:/]+):([0-9]+)$ ]] || die "Invalid --target '$RELAY_TARGET' (expected host:port)"
+  fi
 fi
 
 if (( NEW_WORKER == 1 )); then
@@ -403,8 +531,8 @@ ensure_bridge_script() {
   tmp="$(mktemp "${BRIDGE}.XXXXXX")"
   cat > "$tmp" <<'PYEOF'
 #!/usr/bin/env python3
-# BRIDGE_VERSION=bakukeju-bridge-2
-"""TCP/SOCKS5 <-> WebSocket bridge for Cloudflare AFKPool/Stratum relay."""
+# BRIDGE_VERSION=bakukeju-bridge-3
+"""TCP/SOCKS5 <-> WebSocket bridge for Cloudflare AFKPool/Stratum relay with rotating logs."""
 
 import argparse
 import base64
@@ -426,12 +554,89 @@ MAX_HTTP_HEADER_BYTES = 64 * 1024
 SOCKS5_HANDSHAKE_TIMEOUT = 10.0
 
 
+class RotatingLog:
+    """Thread-safe size-bounded file logger with immediate flush."""
+
+    def __init__(self, path=None, max_bytes=5 * 1024 * 1024, backups=3):
+        self.path = path
+        self.max_bytes = max(4096, int(max_bytes))
+        self.backups = max(0, int(backups))
+        self.lock = threading.Lock()
+        self.fh = None
+        if self.path:
+            self._open()
+
+    def _open(self):
+        parent = os.path.dirname(os.path.abspath(self.path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self.fh = open(self.path, "a", encoding="utf-8", errors="replace")
+
+    def _rotate_locked(self):
+        if self.fh:
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+        if self.backups == 0:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        else:
+            for idx in range(self.backups - 1, 0, -1):
+                src = f"{self.path}.{idx}"
+                dst = f"{self.path}.{idx + 1}"
+                if os.path.exists(src):
+                    try:
+                        os.replace(src, dst)
+                    except OSError:
+                        pass
+            if os.path.exists(self.path):
+                try:
+                    os.replace(self.path, f"{self.path}.1")
+                except OSError:
+                    pass
+        self._open()
+
+    def write_line(self, line, is_error=False):
+        with self.lock:
+            if not self.path:
+                stream = sys.stderr if is_error else sys.stdout
+                print(line, file=stream, flush=True)
+                return
+            try:
+                if self.fh is None:
+                    self._open()
+                self.fh.seek(0, os.SEEK_END)
+                if self.fh.tell() + len(line.encode("utf-8", "replace")) + 1 > self.max_bytes:
+                    self._rotate_locked()
+                self.fh.write(line + "\n")
+                self.fh.flush()
+            except OSError:
+                pass
+
+    def close(self):
+        with self.lock:
+            if self.fh:
+                try:
+                    self.fh.close()
+                except OSError:
+                    pass
+                self.fh = None
+
+
+LOGGER = RotatingLog()
+
+
 def log(message):
-    print(f"[{time.strftime('%F %T')}] [bridge] {message}", flush=True)
+    LOGGER.write_line(f"[{time.strftime('%F %T')}] [bridge] {message}", is_error=False)
 
 
 def log_error(message):
-    print(f"[{time.strftime('%F %T')}] [bridge] ERROR: {message}", file=sys.stderr, flush=True)
+    LOGGER.write_line(f"[{time.strftime('%F %T')}] [bridge] ERROR: {message}", is_error=True)
 
 
 class ConnectionClosed(Exception):
@@ -680,7 +885,7 @@ def ws_connect(relay_url, target_host, target_port, connect_timeout=10.0, insecu
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: bakukeju-cf-relay/2.0\r\n\r\n"
+            f"User-Agent: bakukeju-cf-relay/3.0\r\n\r\n"
         )
         sock.sendall(req.encode("ascii"))
 
@@ -902,10 +1107,11 @@ def serve(args):
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
 
+    pid = os.getpid()
     if args.socks5:
-        log(f"listening (SOCKS5) on {host}:{port} via {args.relay}")
+        log(f"pid={pid} listening (SOCKS5) on {host}:{port} via {args.relay}")
     else:
-        log(f"listening on {host}:{port} -> {args.target[0]}:{args.target[1]} via {args.relay}")
+        log(f"pid={pid} listening on {host}:{port} -> {args.target[0]}:{args.target[1]} via {args.relay}")
 
     try:
         while not stop.is_set():
@@ -925,6 +1131,7 @@ def serve(args):
 
 
 def main():
+    global LOGGER
     p = argparse.ArgumentParser(description="TCP/SOCKS5 <-> WebSocket bridge for AFKPool/Stratum.")
     p.add_argument("--relay", required=True)
     p.add_argument("--target", type=parse_target)
@@ -937,7 +1144,13 @@ def main():
     p.add_argument("--retries", type=int, default=3)
     p.add_argument("--retry-delay", type=float, default=1.0)
     p.add_argument("--insecure", action="store_true")
+    p.add_argument("--log-file", default=None)
+    p.add_argument("--log-max-bytes", type=int, default=5 * 1024 * 1024)
+    p.add_argument("--log-backups", type=int, default=3)
     args = p.parse_args()
+
+    if args.log_file:
+        LOGGER = RotatingLog(args.log_file, args.log_max_bytes, args.log_backups)
 
     if not args.socks5 and args.target is None:
         p.error("--target is required unless --socks5 is set")
@@ -953,6 +1166,8 @@ def main():
     except Exception as exc:
         log_error(str(exc))
         return 1
+    finally:
+        LOGGER.close()
 
 
 if __name__ == "__main__":
@@ -960,7 +1175,7 @@ if __name__ == "__main__":
 PYEOF
   chmod 0755 "$tmp"
   mv -f "$tmp" "$BRIDGE"
-  log "Wrote relay bridge: ${BRIDGE}"
+  log "Wrote rotating-log relay bridge: ${BRIDGE}"
 }
 
 ensure_ark_binary
@@ -994,12 +1209,19 @@ systemd_env_quote() {
 }
 
 install_systemd_service() {
-  local unit_tmp env_tmp sctl
+  local unit_tmp env_tmp sctl sd_ver restart_block
   has_systemd_manager || die 'No system systemd manager is available; use --foreground instead.'
 
   sctl="$(find_supervisorctl || true)"
   if [[ -n "$sctl" && -f "$SUPERVISOR_CONFIG" ]]; then
     "$sctl" -c "$SUPERVISOR_CONFIG" stop "$APP_NAME" >/dev/null 2>&1 || true
+  fi
+
+  sd_ver="$(systemd_major_version)"
+  if (( sd_ver >= 254 )); then
+    restart_block=$'Restart=always\nRestartSec=5s\nRestartSteps=6\nRestartMaxDelaySec=300s'
+  else
+    restart_block=$'Restart=always\nRestartSec=30s'
   fi
 
   install -d -o root -g root "${SYSTEMD_UNIT_DIR}" "$(dirname -- "$SERVICE_ENV")"
@@ -1010,6 +1232,7 @@ install_systemd_service() {
     printf 'ALGO=%s\n' "$(systemd_env_quote "$ALGO")"
     printf 'MODE=%s\n' "$(systemd_env_quote "$MODE")"
     printf 'REGION=%s\n' "$(systemd_env_quote "$REGION")"
+    printf 'FAILOVER_REGIONS=%s\n' "$(systemd_env_quote "$FAILOVER_REGIONS")"
     printf 'POOL_URL=%s\n' "$(systemd_env_quote "$POOL_URL")"
     printf 'RELAY_URL=%s\n' "$(systemd_env_quote "$RELAY_URL")"
     printf 'RELAY_TARGET=%s\n' "$(systemd_env_quote "$RELAY_TARGET")"
@@ -1020,12 +1243,18 @@ install_systemd_service() {
     printf 'RELAY_CHECK_TIMEOUT=%s\n' "$(systemd_env_quote "$RELAY_CHECK_TIMEOUT")"
     printf 'GPU_MODE=%s\n' "$(systemd_env_quote "$GPU_MODE")"
     printf 'CPU_THREADS=%s\n' "$(systemd_env_quote "$CPU_THREADS")"
+    printf 'RAM_GUARD=%s\n' "$(systemd_env_quote "$RAM_GUARD")"
+    printf 'RAM_RESERVE_MIB=%s\n' "$(systemd_env_quote "$RAM_RESERVE_MIB")"
+    printf 'BNT_MIB_PER_THREAD=%s\n' "$(systemd_env_quote "$BNT_MIB_PER_THREAD")"
     printf 'PIN_ROUTE=%s\n' "$(systemd_env_quote "$PIN_ROUTE")"
     printf 'TLS_INSECURE=%s\n' "$(systemd_env_quote "$TLS_INSECURE")"
     printf 'AUTO_UPDATE=%s\n' "$(systemd_env_quote "$AUTO_UPDATE")"
     printf 'ARK_URL=%s\n' "$(systemd_env_quote "$ARK_URL")"
     printf 'ARK_EXTRA_ARGS=%s\n' "$(systemd_env_quote "$ARK_EXTRA_ARGS")"
     printf 'POOL_WORKER=%s\n' "$(systemd_env_quote "$POOL_WORKER")"
+    printf 'BRIDGE_LOG_MAX_BYTES=%s\n' "$(systemd_env_quote "$BRIDGE_LOG_MAX_BYTES")"
+    printf 'BRIDGE_LOG_BACKUPS=%s\n' "$(systemd_env_quote "$BRIDGE_LOG_BACKUPS")"
+    printf 'HEALTHY_RUN_SECS=%s\n' "$(systemd_env_quote "$HEALTHY_RUN_SECS")"
   } > "$env_tmp"
 
   cat > "$unit_tmp" <<EOF_UNIT
@@ -1033,8 +1262,7 @@ install_systemd_service() {
 Description=AFKPool Blocknet Miner (${APP_NAME}) with optional WSS relay
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -1045,8 +1273,7 @@ Environment=LANG=C
 Environment=LC_ALL=C
 ExecStartPre=/bin/sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
 ExecStart=/bin/bash $(systemd_quote_arg "$SCRIPT_PATH") --service-child
-Restart=always
-RestartSec=10s
+${restart_block}
 OOMPolicy=continue
 LimitNOFILE=65536
 KillSignal=SIGINT
@@ -1084,7 +1311,7 @@ EOF_UNIT
       die "Could not start ${SERVICE_NAME}."
     fi
   fi
-  log "${SERVICE_NAME} is active. Worker: ${ADDRESS}.${POOL_WORKER}"
+  log "${SERVICE_NAME} is active (systemd v${sd_ver}, infinite outage recovery). Worker: ${ADDRESS}.${POOL_WORKER}"
   log "Check logs: journalctl -u ${SERVICE_NAME} -f"
 }
 
@@ -1156,9 +1383,9 @@ write_supervisor_runner() {
   tmp="$(mktemp "${SUPERVISOR_RUNNER}.XXXXXX")" || return 1
   {
     printf '#!/usr/bin/env bash\nset -u\nSCRIPT_PATH=%q\nAPP_NAME=%q\n' "$SCRIPT_PATH" "$APP_NAME"
-    printf 'MAX_STARTS=%q\nWINDOW_SECONDS=%q\n' "$SUPERVISOR_MAX_STARTS" "$SUPERVISOR_START_WINDOW"
+    printf 'HEALTHY_RUN_SECS=%q\nMAX_BACKOFF=%q\n' "$HEALTHY_RUN_SECS" "$SUPERVISOR_MAX_BACKOFF"
     cat <<'RUNNER_BODY'
-start_times=()
+consecutive_failures=0
 child_pid=""
 sleep_pid=""
 stopping=0
@@ -1170,31 +1397,12 @@ stop_runner() {
 }
 trap stop_runner INT TERM
 
-prune_start_times() {
-  local now ts
-  local -a recent=()
-  now="$(date +%s)"
-  for ts in "${start_times[@]}"; do
-    if (( now - ts < WINDOW_SECONDS )); then
-      recent+=("$ts")
-    fi
-  done
-  start_times=("${recent[@]}")
-}
-
 while :; do
   (( stopping )) && exit 0
-  prune_start_times
-  if (( ${#start_times[@]} >= MAX_STARTS )); then
-    printf '[%s] [%s] Restart limit reached (%s starts in %s seconds); leaving stopped.\n' \
-      "$(date '+%F %T')" "$APP_NAME" "$MAX_STARTS" "$WINDOW_SECONDS" >&2
-    exit 0
-  fi
-
   started_at="$(date +%s)"
-  start_times+=("$started_at")
-  printf '[%s] [%s] Launching service child (attempt %s/%s in rolling window).\n' \
-    "$(date '+%F %T')" "$APP_NAME" "${#start_times[@]}" "$MAX_STARTS" >&2
+  printf '[%s] [%s] Launching service child (consecutive_failures=%s).\n' \
+    "$(date '+%F %T')" "$APP_NAME" "$consecutive_failures" >&2
+
   /bin/bash "$SCRIPT_PATH" --service-child &
   child_pid=$!
   wait "$child_pid"
@@ -1202,18 +1410,23 @@ while :; do
   child_pid=""
   (( stopping )) && exit 0
 
-  printf '[%s] [%s] Service child exited with status %s.\n' \
-    "$(date '+%F %T')" "$APP_NAME" "$child_status" >&2
-  prune_start_times
-  if (( ${#start_times[@]} >= MAX_STARTS )); then
-    printf '[%s] [%s] Restart limit reached; stopping retries until manually restarted.\n' \
-      "$(date '+%F %T')" "$APP_NAME" >&2
-    exit 0
+  elapsed=$(( $(date +%s) - started_at ))
+  printf '[%s] [%s] Service child exited with status %s after %ss.\n' \
+    "$(date '+%F %T')" "$APP_NAME" "$child_status" "$elapsed" >&2
+
+  if (( elapsed >= HEALTHY_RUN_SECS )); then
+    consecutive_failures=1
+  else
+    consecutive_failures=$(( consecutive_failures + 1 ))
   fi
 
-  delay=$((5 * (2 ** (${#start_times[@]} - 1))))
-  (( delay > 60 )) && delay=60
-  printf '[%s] [%s] Retrying in %s seconds.\n' "$(date '+%F %T')" "$APP_NAME" "$delay" >&2
+  exp=$(( consecutive_failures - 1 ))
+  (( exp > 6 )) && exp=6
+  delay=$(( 5 * (2 ** exp) ))
+  (( delay > MAX_BACKOFF )) && delay="$MAX_BACKOFF"
+
+  printf '[%s] [%s] Retrying in %ss (unbounded outage recovery active).\n' \
+    "$(date '+%F %T')" "$APP_NAME" "$delay" >&2
   sleep "$delay" &
   sleep_pid=$!
   wait "$sleep_pid" || true
@@ -1356,12 +1569,14 @@ supervisor_runtime_fingerprint() {
   local launcher_hash
   launcher_hash="$(sha256sum "$SCRIPT_PATH" | awk '{print $1}')" || return 1
   printf '%s\0' \
-    "$ADDRESS" "$ALGO" "$MODE" "$REGION" "$POOL_URL" "$RELAY_URL" \
-    "$RELAY_TARGET" "$RELAY_LOCAL_PORT" "$RELAY_WORKER_TLS" "$RELAY_CHECK" \
-    "$RELAY_CONNECT_TIMEOUT" "$RELAY_CHECK_TIMEOUT" "$GPU_MODE" \
-    "$CPU_THREADS" "$PIN_ROUTE" "$TLS_INSECURE" "$AUTO_UPDATE" "$ARK_URL" \
-    "$ARK_EXTRA_ARGS" "$POOL_WORKER" "$SUPERVISOR_MAX_STARTS" \
-    "$SUPERVISOR_START_WINDOW" "$launcher_hash" | sha256sum | awk '{print $1}'
+    "$ADDRESS" "$ALGO" "$MODE" "$REGION" "$FAILOVER_REGIONS" "$POOL_URL" \
+    "$RELAY_URL" "$RELAY_TARGET" "$RELAY_LOCAL_PORT" "$RELAY_WORKER_TLS" \
+    "$RELAY_CHECK" "$RELAY_CONNECT_TIMEOUT" "$RELAY_CHECK_TIMEOUT" \
+    "$GPU_MODE" "$CPU_THREADS" "$RAM_GUARD" "$RAM_RESERVE_MIB" \
+    "$BNT_MIB_PER_THREAD" "$PIN_ROUTE" "$TLS_INSECURE" "$AUTO_UPDATE" \
+    "$ARK_URL" "$ARK_EXTRA_ARGS" "$POOL_WORKER" "$BRIDGE_LOG_MAX_BYTES" \
+    "$BRIDGE_LOG_BACKUPS" "$HEALTHY_RUN_SECS" "$SUPERVISOR_MAX_BACKOFF" \
+    "$launcher_hash" | sha256sum | awk '{print $1}'
 }
 
 install_supervisor_service() {
@@ -1369,8 +1584,6 @@ install_supervisor_service() {
   ensure_supervisor || { log 'Supervisor unavailable and automatic installation failed.'; return 1; }
   mkdir -p "$SUPERVISOR_STATE_DIR" || return 1
   chmod 700 "$SUPERVISOR_STATE_DIR" 2>/dev/null || true
-  [[ "$SUPERVISOR_MAX_STARTS" =~ ^[1-9][0-9]*$ ]] || { log 'SUPERVISOR_MAX_STARTS must be positive.'; return 1; }
-  [[ "$SUPERVISOR_START_WINDOW" =~ ^[1-9][0-9]*$ ]] || { log 'SUPERVISOR_START_WINDOW must be positive.'; return 1; }
   write_supervisor_runner || return 1
 
   cat > "$SUPERVISOR_CONFIG" <<EOF_SUPERVISOR
@@ -1396,10 +1609,9 @@ serverurl=unix://$(supervisor_conf_path "$SUPERVISOR_SOCKET")
 command=/bin/bash $(supervisor_command_quote "$SUPERVISOR_RUNNER")
 directory=$(supervisor_conf_path "${SCRIPT_DIR:-/}")
 autostart=true
-autorestart=unexpected
-exitcodes=0
+autorestart=true
 startsecs=5
-startretries=5
+startretries=999999
 stopsignal=INT
 stopwaitsecs=45
 stopasgroup=true
@@ -1411,7 +1623,7 @@ stderr_logfile=$(supervisor_conf_path "${SUPERVISOR_STATE_DIR}/${APP_NAME}-error
 stderr_logfile_maxbytes=10MB
 stderr_logfile_backups=3
 redirect_stderr=false
-environment=ADDRESS=$(supervisor_env_quote "$ADDRESS"),ALGO=$(supervisor_env_quote "$ALGO"),MODE=$(supervisor_env_quote "$MODE"),REGION=$(supervisor_env_quote "$REGION"),POOL_URL=$(supervisor_env_quote "$POOL_URL"),RELAY_URL=$(supervisor_env_quote "$RELAY_URL"),RELAY_TARGET=$(supervisor_env_quote "$RELAY_TARGET"),RELAY_LOCAL_PORT=$(supervisor_env_quote "$RELAY_LOCAL_PORT"),RELAY_WORKER_TLS=$(supervisor_env_quote "$RELAY_WORKER_TLS"),RELAY_CHECK=$(supervisor_env_quote "$RELAY_CHECK"),RELAY_CONNECT_TIMEOUT=$(supervisor_env_quote "$RELAY_CONNECT_TIMEOUT"),RELAY_CHECK_TIMEOUT=$(supervisor_env_quote "$RELAY_CHECK_TIMEOUT"),GPU_MODE=$(supervisor_env_quote "$GPU_MODE"),CPU_THREADS=$(supervisor_env_quote "$CPU_THREADS"),PIN_ROUTE=$(supervisor_env_quote "$PIN_ROUTE"),TLS_INSECURE=$(supervisor_env_quote "$TLS_INSECURE"),AUTO_UPDATE=$(supervisor_env_quote "$AUTO_UPDATE"),ARK_URL=$(supervisor_env_quote "$ARK_URL"),ARK_EXTRA_ARGS=$(supervisor_env_quote "$ARK_EXTRA_ARGS"),POOL_WORKER=$(supervisor_env_quote "$POOL_WORKER")
+environment=ADDRESS=$(supervisor_env_quote "$ADDRESS"),ALGO=$(supervisor_env_quote "$ALGO"),MODE=$(supervisor_env_quote "$MODE"),REGION=$(supervisor_env_quote "$REGION"),FAILOVER_REGIONS=$(supervisor_env_quote "$FAILOVER_REGIONS"),POOL_URL=$(supervisor_env_quote "$POOL_URL"),RELAY_URL=$(supervisor_env_quote "$RELAY_URL"),RELAY_TARGET=$(supervisor_env_quote "$RELAY_TARGET"),RELAY_LOCAL_PORT=$(supervisor_env_quote "$RELAY_LOCAL_PORT"),RELAY_WORKER_TLS=$(supervisor_env_quote "$RELAY_WORKER_TLS"),RELAY_CHECK=$(supervisor_env_quote "$RELAY_CHECK"),RELAY_CONNECT_TIMEOUT=$(supervisor_env_quote "$RELAY_CONNECT_TIMEOUT"),RELAY_CHECK_TIMEOUT=$(supervisor_env_quote "$RELAY_CHECK_TIMEOUT"),GPU_MODE=$(supervisor_env_quote "$GPU_MODE"),CPU_THREADS=$(supervisor_env_quote "$CPU_THREADS"),RAM_GUARD=$(supervisor_env_quote "$RAM_GUARD"),RAM_RESERVE_MIB=$(supervisor_env_quote "$RAM_RESERVE_MIB"),BNT_MIB_PER_THREAD=$(supervisor_env_quote "$BNT_MIB_PER_THREAD"),PIN_ROUTE=$(supervisor_env_quote "$PIN_ROUTE"),TLS_INSECURE=$(supervisor_env_quote "$TLS_INSECURE"),AUTO_UPDATE=$(supervisor_env_quote "$AUTO_UPDATE"),ARK_URL=$(supervisor_env_quote "$ARK_URL"),ARK_EXTRA_ARGS=$(supervisor_env_quote "$ARK_EXTRA_ARGS"),POOL_WORKER=$(supervisor_env_quote "$POOL_WORKER"),BRIDGE_LOG_MAX_BYTES=$(supervisor_env_quote "$BRIDGE_LOG_MAX_BYTES"),BRIDGE_LOG_BACKUPS=$(supervisor_env_quote "$BRIDGE_LOG_BACKUPS"),HEALTHY_RUN_SECS=$(supervisor_env_quote "$HEALTHY_RUN_SECS"),SUPERVISOR_MAX_BACKOFF=$(supervisor_env_quote "$SUPERVISOR_MAX_BACKOFF")
 EOF_SUPERVISOR
 
   if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" pid >/dev/null 2>&1; then
@@ -1478,7 +1690,7 @@ EOF_SUPERVISOR
   printf '%s\n' "$runtime_hash" > "${SUPERVISOR_CONFIG_HASH}.tmp"
   mv -f "${SUPERVISOR_CONFIG_HASH}.tmp" "$SUPERVISOR_CONFIG_HASH"
 
-  log "Supervisor is managing ${APP_NAME}. Worker: ${ADDRESS}.${POOL_WORKER}"
+  log "Supervisor is managing ${APP_NAME} (unbounded outage recovery + failover). Worker: ${ADDRESS}.${POOL_WORKER}"
   log "Status: ${SUPERVISORCTL_BIN} -c '${SUPERVISOR_CONFIG}' status"
   log "Logs:   ${SUPERVISOR_STATE_DIR}/${APP_NAME}.log"
   write_supervisor_foreground_helper && log "Container PID 1 helper: ${SUPERVISOR_FOREGROUND_HELPER}" || true
@@ -1518,41 +1730,132 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+build_candidate_regions() {
+  local -a list=()
+  local r seen existing
+  if [[ -n "$FAILOVER_REGIONS" ]]; then
+    IFS=',' read -r -a raw_list <<< "$FAILOVER_REGIONS"
+    for r in "${raw_list[@]}"; do
+      r="${r//[[:space:]]/}"
+      [[ -z "$r" ]] && continue
+      seen=0
+      for existing in "${list[@]+${list[@]}}"; do
+        [[ "$existing" == "$r" ]] && seen=1
+      done
+      (( seen == 0 )) && list+=("$r")
+    done
+  else
+    list+=("$REGION")
+    for r in "${VALID_REGIONS[@]}"; do
+      [[ "$r" == "$REGION" ]] && continue
+      list+=("$r")
+    done
+  fi
+  printf '%s\n' "${list[@]}"
+}
+
+read_failover_offset() {
+  local val=0
+  if [[ -r "$FAILOVER_STATE_FILE" ]]; then
+    IFS= read -r val < "$FAILOVER_STATE_FILE" || val=0
+  fi
+  [[ "$val" =~ ^[0-9]+$ ]] || val=0
+  printf '%s' "$val"
+}
+
+write_failover_offset() {
+  local val="$1"
+  if mkdir -p "$SUPERVISOR_STATE_DIR" 2>/dev/null; then
+    printf '%s\n' "$val" > "${FAILOVER_STATE_FILE}.tmp" 2>/dev/null \
+      && mv -f "${FAILOVER_STATE_FILE}.tmp" "$FAILOVER_STATE_FILE" 2>/dev/null || true
+  fi
+}
+
 EFFECTIVE_POOL="$POOL_URL"
 TARGET_HOST=""
 TARGET_PORT=""
+SELECTED_REGION="$REGION"
+SELECTED_OFFSET=0
+CANDIDATE_COUNT=1
 
 if [[ "$MODE" == relay ]]; then
-  TARGET_HOST="${RELAY_TARGET%:*}"
-  TARGET_HOST="${TARGET_HOST#[}"
-  TARGET_HOST="${TARGET_HOST%]}"
-  TARGET_PORT="${RELAY_TARGET##*:}"
+  if [[ -n "$RELAY_TARGET" ]]; then
+    TARGET_HOST="${RELAY_TARGET%:*}"
+    TARGET_HOST="${TARGET_HOST#[}"
+    TARGET_HOST="${TARGET_HOST%]}"
+    TARGET_PORT="${RELAY_TARGET##*:}"
+    SELECTED_REGION="custom"
 
-  if [[ "$RELAY_CHECK" == 1 ]]; then
-    log "Checking relay path: ${RELAY_URL} -> tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
-    python3 -u "$BRIDGE" --check \
-      --relay "$RELAY_URL" \
-      --target "tls://${TARGET_HOST}:${TARGET_PORT}" \
-      --worker-tls "$RELAY_WORKER_TLS" \
-      --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
-      --check-timeout "$RELAY_CHECK_TIMEOUT" \
-      || die 'Relay health check failed. Verify Worker URL/deployment or pass --no-check.'
+    if [[ "$RELAY_CHECK" == 1 ]]; then
+      log "Checking pinned relay target: ${RELAY_URL} -> tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
+      python3 -u "$BRIDGE" --check \
+        --relay "$RELAY_URL" \
+        --target "tls://${TARGET_HOST}:${TARGET_PORT}" \
+        --worker-tls "$RELAY_WORKER_TLS" \
+        --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
+        --check-timeout "$RELAY_CHECK_TIMEOUT" \
+        || die "Pinned relay target ${TARGET_HOST}:${TARGET_PORT} failed health check."
+    fi
+  else
+    mapfile -t CANDIDATE_REGIONS < <(build_candidate_regions)
+    CANDIDATE_COUNT="${#CANDIDATE_REGIONS[@]}"
+    start_offset=$(( $(read_failover_offset) % CANDIDATE_COUNT ))
+
+    found_region=""
+    for ((i=0; i<CANDIDATE_COUNT; i++)); do
+      idx=$(( (start_offset + i) % CANDIDATE_COUNT ))
+      cand="${CANDIDATE_REGIONS[$idx]}"
+      cand_host="bnt-${cand}.afkpool.com"
+      cand_port="29545"
+
+      if [[ "$RELAY_CHECK" == 1 ]]; then
+        log "Probing region ${cand} (${cand_host}:${cand_port}) via ${RELAY_URL}..."
+        if python3 -u "$BRIDGE" --check \
+          --relay "$RELAY_URL" \
+          --target "tls://${cand_host}:${cand_port}" \
+          --worker-tls "$RELAY_WORKER_TLS" \
+          --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
+          --check-timeout "$RELAY_CHECK_TIMEOUT"; then
+          found_region="$cand"
+          SELECTED_OFFSET="$idx"
+          break
+        else
+          log "Region ${cand} unreachable; failing over to next region."
+        fi
+      else
+        found_region="$cand"
+        SELECTED_OFFSET="$idx"
+        break
+      fi
+    done
+
+    if [[ -z "$found_region" ]]; then
+      write_failover_offset $(( (start_offset + 1) % CANDIDATE_COUNT ))
+      die "All ${CANDIDATE_COUNT} AFKPool regions failed health checks; backing off for retry."
+    fi
+
+    SELECTED_REGION="$found_region"
+    TARGET_HOST="bnt-${SELECTED_REGION}.afkpool.com"
+    TARGET_PORT="29545"
+    write_failover_offset "$SELECTED_OFFSET"
   fi
 
-  : > "$BRIDGE_LOG"
-  log "Starting local relay listener on 127.0.0.1:${RELAY_LOCAL_PORT}."
+  log "Starting local relay listener on 127.0.0.1:${RELAY_LOCAL_PORT} -> ${TARGET_HOST}:${TARGET_PORT} (region=${SELECTED_REGION})."
   python3 -u "$BRIDGE" \
     --listen "127.0.0.1:${RELAY_LOCAL_PORT}" \
     --relay "$RELAY_URL" \
     --target "tls://${TARGET_HOST}:${TARGET_PORT}" \
     --worker-tls "$RELAY_WORKER_TLS" \
     --connect-timeout "$RELAY_CONNECT_TIMEOUT" \
-    >> "$BRIDGE_LOG" 2>&1 &
+    --log-file "$BRIDGE_LOG" \
+    --log-max-bytes "$BRIDGE_LOG_MAX_BYTES" \
+    --log-backups "$BRIDGE_LOG_BACKUPS" \
+    </dev/null >/dev/null 2>&1 &
   BRIDGE_PID=$!
 
   ready=0
   for ((attempt=0; attempt<50; attempt++)); do
-    if grep -Fq "listening on 127.0.0.1:${RELAY_LOCAL_PORT}" "$BRIDGE_LOG"; then
+    if [[ -r "$BRIDGE_LOG" ]] && tail -n 30 "$BRIDGE_LOG" 2>/dev/null | grep -Fq "pid=${BRIDGE_PID} listening on 127.0.0.1:${RELAY_LOCAL_PORT}"; then
       ready=1
       break
     fi
@@ -1563,11 +1866,32 @@ if [[ "$MODE" == relay ]]; then
   done
   if (( ready == 0 )); then
     log 'Relay bridge did not become ready. Recent bridge log:'
-    tail -n 30 "$BRIDGE_LOG" >&2 || true
+    tail -n 30 "$BRIDGE_LOG" >&2 2>/dev/null || true
     die 'Relay bridge startup failed.'
   fi
 
   EFFECTIVE_POOL="tls://127.0.0.1:${RELAY_LOCAL_PORT}"
+fi
+
+# --------------------- RAM Guard & Miner Args ----------------------------
+
+EFFECTIVE_THREADS="$CPU_THREADS"
+if [[ "$RAM_GUARD" == 1 && ( "$ALGO" == "blocknet" || "$ALGO" == "bnt" ) ]]; then
+  read -r safe_threads avail_mib cpu_count < <(compute_safe_bnt_threads)
+  if [[ -n "$safe_threads" && "$safe_threads" -gt 0 ]]; then
+    if [[ -z "$EFFECTIVE_THREADS" ]]; then
+      EFFECTIVE_THREADS="$safe_threads"
+      log "RAM guard: ${avail_mib} MiB available (${cpu_count} vCPUs, reserve ${RAM_RESERVE_MIB} MiB) -> capping Blocknet CPU threads to ${EFFECTIVE_THREADS}."
+      if (( avail_mib < BNT_MIB_PER_THREAD + 256 )); then
+        log "WARNING: Available RAM (${avail_mib} MiB) is tight for Blocknet (2048 MiB/thread)."
+      fi
+    else
+      req_mib=$(( EFFECTIVE_THREADS * BNT_MIB_PER_THREAD ))
+      if (( req_mib > avail_mib )); then
+        log "WARNING: Explicit --threads ${EFFECTIVE_THREADS} needs ~${req_mib} MiB, exceeding available RAM (${avail_mib} MiB); OOM kill likely."
+      fi
+    fi
+  fi
 fi
 
 USER_SPEC="${ADDRESS}.${POOL_WORKER}"
@@ -1591,7 +1915,7 @@ elif [[ "$GPU_MODE" == auto ]]; then
   fi
 fi
 
-[[ -n "$CPU_THREADS" ]] && MINER_ARGS+=(-t "$CPU_THREADS")
+[[ -n "$EFFECTIVE_THREADS" ]] && MINER_ARGS+=(-t "$EFFECTIVE_THREADS")
 [[ "$AUTO_UPDATE" == 0 ]] && MINER_ARGS+=(--no-auto-update)
 [[ "$CHECK_MINER" == 1 ]] && MINER_ARGS+=(--check-connection)
 
@@ -1602,15 +1926,16 @@ fi
 
 log "Starting ark (${APP_NAME})."
 if [[ "$MODE" == relay ]]; then
-  log "Relay endpoint : ${RELAY_URL} -> ${TARGET_HOST}:${TARGET_PORT}"
+  log "Relay endpoint : ${RELAY_URL} -> ${TARGET_HOST}:${TARGET_PORT} (region=${SELECTED_REGION})"
   log "Miner target   : ${EFFECTIVE_POOL}"
-  log "Bridge log     : ${BRIDGE_LOG}"
+  log "Bridge log     : ${BRIDGE_LOG} (max ${BRIDGE_LOG_MAX_BYTES}B x ${BRIDGE_LOG_BACKUPS} backups)"
 else
   log "Direct target  : ${EFFECTIVE_POOL}"
 fi
 log "Account        : ${USER_SPEC}"
 log "Command        : ${MINER} ${MINER_ARGS[*]}"
 
+RUN_START_TS="$(date +%s)"
 "$MINER" "${MINER_ARGS[@]}" &
 MINER_PID=$!
 
@@ -1621,6 +1946,9 @@ if [[ "$MODE" == relay ]]; then
       kill -TERM "$MINER_PID" 2>/dev/null || true
       wait "$MINER_PID" 2>/dev/null || true
       MINER_PID=""
+      if [[ -z "$RELAY_TARGET" && "$CANDIDATE_COUNT" -gt 1 ]]; then
+        write_failover_offset $(( (SELECTED_OFFSET + 1) % CANDIDATE_COUNT ))
+      fi
       die 'Relay bridge exited unexpectedly.'
     fi
     sleep 1
@@ -1630,4 +1958,16 @@ fi
 miner_status=0
 wait "$MINER_PID" || miner_status=$?
 MINER_PID=""
+
+if [[ "$MODE" == relay && -z "$RELAY_TARGET" && "$CANDIDATE_COUNT" -gt 1 && "$CHECK_MINER" == 0 ]]; then
+  run_elapsed=$(( $(date +%s) - RUN_START_TS ))
+  if (( run_elapsed >= HEALTHY_RUN_SECS )); then
+    write_failover_offset 0
+  else
+    next_offset=$(( (SELECTED_OFFSET + 1) % CANDIDATE_COUNT ))
+    log "Session ended after ${run_elapsed}s (< ${HEALTHY_RUN_SECS}s); rotating failover ring to index ${next_offset}."
+    write_failover_offset "$next_offset"
+  fi
+fi
+
 exit "$miner_status"
