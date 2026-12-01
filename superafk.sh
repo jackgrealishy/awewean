@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 # All-in-one AFKPool (ark) miner + embedded Cloudflare WSS relay bridge.
+# Zero OS-level modifications (no /etc/hosts, no unshare, no mount).
 # Auto-downloads ./ark and writes ./cf-relay-bridge.py beside this script.
-# Uses systemd (bakukeju.service) when available; otherwise uses a private
-# Supervisor instance (never runs both concurrently).
+# Uses systemd (bakukeju.service) when available; otherwise private Supervisor.
 
 ADDRESS="${ADDRESS:-7eseCPTmrS9bmYs4oonUq3WjMxTW8nsY3ueyYCBCT6BTWiWAxHGKmMEaGuUexXXxzYUWt95NmnxZMvQC5GLqcDEzQJEWm}"
 ALGO="${ALGO:-blocknet}"
 MODE="${MODE:-relay}"                         # relay | direct
 REGION="${REGION:-sg}"                        # eu|eu2|hk|jp|sg|us|us2|us3|random
 POOL_URL="${POOL_URL:-auto}"                  # direct mode -o value (default: auto)
-RELAY_URL="${RELAY_URL:-}"                    # e.g. wss://afk-relay.example.workers.dev/sg
+RELAY_URL="${RELAY_URL:-wss://bakukeju.jackgrealishy.workers.dev}"
 RELAY_TARGET="${RELAY_TARGET:-}"              # empty = auto bnt-<region>.afkpool.com:29545
 RELAY_LOCAL_PORT="${RELAY_LOCAL_PORT:-29545}"
-RELAY_WORKER_TLS="${RELAY_WORKER_TLS:-off}"   # off (passthrough for ark) | on | auto
+RELAY_WORKER_TLS="${RELAY_WORKER_TLS:-off}"   # off (raw TCP passthrough for ark) | on | auto
 RELAY_CHECK="${RELAY_CHECK:-1}"               # 1 = probe Worker -> pool before mining
 RELAY_CONNECT_TIMEOUT="${RELAY_CONNECT_TIMEOUT:-15}"
 RELAY_CHECK_TIMEOUT="${RELAY_CHECK_TIMEOUT:-90}"
@@ -21,6 +21,7 @@ RELAY_CHECK_TIMEOUT="${RELAY_CHECK_TIMEOUT:-90}"
 GPU_MODE="${GPU_MODE:-auto}"                  # auto | off | on (auto adds --no-gpu if no CUDA)
 CPU_THREADS="${CPU_THREADS:-}"                # empty = ark auto (2 GiB RAM per BNT thread)
 PIN_ROUTE="${PIN_ROUTE:-1}"                   # 1 = pass --pin-route in relay mode
+TLS_INSECURE="${TLS_INSECURE:-1}"             # 1 = pass --tls-insecure for 127.0.0.1 relay
 AUTO_UPDATE="${AUTO_UPDATE:-0}"               # 0 = pass --no-auto-update to ark
 ARK_URL="${ARK_URL:-https://download.afkpool.com/ark-0.3.6-linux-x86_64.3af8cabcedc3ef94.tar.gz}"
 ARK_EXTRA_ARGS="${ARK_EXTRA_ARGS:-}"
@@ -66,6 +67,7 @@ VALID_REGIONS=("eu" "eu2" "hk" "jp" "sg" "us" "us2" "us3")
 
 SERVICE_CHILD=0
 FOREGROUND=0
+CHECK_MINER=0
 NEW_WORKER=0
 UPDATE_MINER=0
 KEEP_BRIDGE=0
@@ -73,7 +75,6 @@ ACTION=""
 
 BRIDGE_PID=""
 MINER_PID=""
-TMP_HOSTS=""
 
 log() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$APP_NAME" "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -123,7 +124,7 @@ Usage: ./$(basename -- "$0") [options]
 
 Connection:
   --mode relay|direct       Connection mode (default: ${MODE})
-  --relay URL               Cloudflare Worker WSS URL (required in relay mode)
+  --relay URL               Cloudflare Worker WSS URL (default: ${RELAY_URL})
   --region REGION           AFKPool region: eu|eu2|hk|jp|sg|us|us2|us3|random (default: ${REGION})
   --target HOST:PORT        Override pool behind relay (default: bnt-<region>.afkpool.com:29545)
   --pool URL                Direct mode -o value (default: ${POOL_URL})
@@ -132,6 +133,7 @@ Connection:
   --connect-timeout SEC     Relay connection timeout (default: ${RELAY_CONNECT_TIMEOUT})
   --check-timeout SEC       Relay probe timeout (default: ${RELAY_CHECK_TIMEOUT})
   --check / --no-check      Enable/skip Worker -> pool probe (default: ${RELAY_CHECK})
+  --check-miner             Run ark --check-connection through the bridge and exit
 
 Mining:
   --address ADDRESS         Blocknet payout address
@@ -139,6 +141,7 @@ Mining:
   --threads N               CPU worker count (2 GiB RAM each for BNT; default: auto)
   --no-gpu                  Force CPU-only mode (--no-gpu)
   --gpu                     Force GPU enabled (skip auto CUDA detection)
+  --strict-tls              Do not pass --tls-insecure to ark
   --pool-worker NAME        Explicit worker name (appended as ADDRESS.WORKER)
   --worker-prefix PREFIX    Prefix for auto-generated worker name (default: none)
   --worker-len N            Random suffix length (default: ${WORKER_LEN})
@@ -171,11 +174,13 @@ while (($#)); do
     --worker-tls) RELAY_WORKER_TLS="${2:?--worker-tls requires off|on|auto}"; shift 2 ;;
     --connect-timeout) RELAY_CONNECT_TIMEOUT="${2:?--connect-timeout requires seconds}"; shift 2 ;;
     --check-timeout) RELAY_CHECK_TIMEOUT="${2:?--check-timeout requires seconds}"; shift 2 ;;
+    --check-miner) CHECK_MINER=1; FOREGROUND=1; shift ;;
     --address) ADDRESS="${2:?--address requires a value}"; shift 2 ;;
     --algo) ALGO="${2:?--algo requires a value}"; shift 2 ;;
     --threads|-t) CPU_THREADS="${2:?--threads requires a number}"; shift 2 ;;
     --no-gpu) GPU_MODE="off"; shift ;;
     --gpu) GPU_MODE="on"; shift ;;
+    --strict-tls) TLS_INSECURE=0; shift ;;
     --pool-worker|--worker) POOL_WORKER="${2:?--pool-worker requires a value}"; shift 2 ;;
     --worker-prefix) WORKER_PREFIX="${2-}"; shift 2 ;;
     --worker-len) WORKER_LEN="${2:?--worker-len requires a number}"; shift 2 ;;
@@ -280,6 +285,7 @@ handle_control_action() {
 case "$MODE" in relay|direct) ;; *) die "--mode must be relay or direct" ;; esac
 case "$GPU_MODE" in auto|off|on) ;; *) die "GPU_MODE must be auto, off, or on" ;; esac
 case "$RELAY_CHECK" in 0|1) ;; *) die "RELAY_CHECK must be 0 or 1" ;; esac
+case "$TLS_INSECURE" in 0|1) ;; *) die "TLS_INSECURE must be 0 or 1" ;; esac
 case "$RELAY_WORKER_TLS" in off|on|auto) ;; *) die "--worker-tls must be off, on, or auto" ;; esac
 if [[ -n "$CPU_THREADS" ]]; then
   [[ "$CPU_THREADS" =~ ^[0-9]+$ ]] || die "--threads must be a non-negative integer"
@@ -303,9 +309,7 @@ else
 fi
 
 if [[ "$MODE" == relay ]]; then
-  if [[ -z "$RELAY_URL" ]]; then
-    die "RELAY_URL is empty. Pass --relay wss://<your-afk-worker>.workers.dev or use --mode direct."
-  fi
+  [[ -n "$RELAY_URL" ]] || die "RELAY_URL cannot be empty in relay mode."
   [[ "$RELAY_URL" == ws://* || "$RELAY_URL" == wss://* ]] || die "Relay URL must start with ws:// or wss://"
   [[ "$RELAY_TARGET" =~ ^(\[[^]]+\]|[^:/]+):([0-9]+)$ ]] || die "Invalid --target '$RELAY_TARGET' (expected host:port)"
 fi
@@ -1017,6 +1021,7 @@ install_systemd_service() {
     printf 'GPU_MODE=%s\n' "$(systemd_env_quote "$GPU_MODE")"
     printf 'CPU_THREADS=%s\n' "$(systemd_env_quote "$CPU_THREADS")"
     printf 'PIN_ROUTE=%s\n' "$(systemd_env_quote "$PIN_ROUTE")"
+    printf 'TLS_INSECURE=%s\n' "$(systemd_env_quote "$TLS_INSECURE")"
     printf 'AUTO_UPDATE=%s\n' "$(systemd_env_quote "$AUTO_UPDATE")"
     printf 'ARK_URL=%s\n' "$(systemd_env_quote "$ARK_URL")"
     printf 'ARK_EXTRA_ARGS=%s\n' "$(systemd_env_quote "$ARK_EXTRA_ARGS")"
@@ -1354,7 +1359,7 @@ supervisor_runtime_fingerprint() {
     "$ADDRESS" "$ALGO" "$MODE" "$REGION" "$POOL_URL" "$RELAY_URL" \
     "$RELAY_TARGET" "$RELAY_LOCAL_PORT" "$RELAY_WORKER_TLS" "$RELAY_CHECK" \
     "$RELAY_CONNECT_TIMEOUT" "$RELAY_CHECK_TIMEOUT" "$GPU_MODE" \
-    "$CPU_THREADS" "$PIN_ROUTE" "$AUTO_UPDATE" "$ARK_URL" \
+    "$CPU_THREADS" "$PIN_ROUTE" "$TLS_INSECURE" "$AUTO_UPDATE" "$ARK_URL" \
     "$ARK_EXTRA_ARGS" "$POOL_WORKER" "$SUPERVISOR_MAX_STARTS" \
     "$SUPERVISOR_START_WINDOW" "$launcher_hash" | sha256sum | awk '{print $1}'
 }
@@ -1406,7 +1411,7 @@ stderr_logfile=$(supervisor_conf_path "${SUPERVISOR_STATE_DIR}/${APP_NAME}-error
 stderr_logfile_maxbytes=10MB
 stderr_logfile_backups=3
 redirect_stderr=false
-environment=ADDRESS=$(supervisor_env_quote "$ADDRESS"),ALGO=$(supervisor_env_quote "$ALGO"),MODE=$(supervisor_env_quote "$MODE"),REGION=$(supervisor_env_quote "$REGION"),POOL_URL=$(supervisor_env_quote "$POOL_URL"),RELAY_URL=$(supervisor_env_quote "$RELAY_URL"),RELAY_TARGET=$(supervisor_env_quote "$RELAY_TARGET"),RELAY_LOCAL_PORT=$(supervisor_env_quote "$RELAY_LOCAL_PORT"),RELAY_WORKER_TLS=$(supervisor_env_quote "$RELAY_WORKER_TLS"),RELAY_CHECK=$(supervisor_env_quote "$RELAY_CHECK"),RELAY_CONNECT_TIMEOUT=$(supervisor_env_quote "$RELAY_CONNECT_TIMEOUT"),RELAY_CHECK_TIMEOUT=$(supervisor_env_quote "$RELAY_CHECK_TIMEOUT"),GPU_MODE=$(supervisor_env_quote "$GPU_MODE"),CPU_THREADS=$(supervisor_env_quote "$CPU_THREADS"),PIN_ROUTE=$(supervisor_env_quote "$PIN_ROUTE"),AUTO_UPDATE=$(supervisor_env_quote "$AUTO_UPDATE"),ARK_URL=$(supervisor_env_quote "$ARK_URL"),ARK_EXTRA_ARGS=$(supervisor_env_quote "$ARK_EXTRA_ARGS"),POOL_WORKER=$(supervisor_env_quote "$POOL_WORKER")
+environment=ADDRESS=$(supervisor_env_quote "$ADDRESS"),ALGO=$(supervisor_env_quote "$ALGO"),MODE=$(supervisor_env_quote "$MODE"),REGION=$(supervisor_env_quote "$REGION"),POOL_URL=$(supervisor_env_quote "$POOL_URL"),RELAY_URL=$(supervisor_env_quote "$RELAY_URL"),RELAY_TARGET=$(supervisor_env_quote "$RELAY_TARGET"),RELAY_LOCAL_PORT=$(supervisor_env_quote "$RELAY_LOCAL_PORT"),RELAY_WORKER_TLS=$(supervisor_env_quote "$RELAY_WORKER_TLS"),RELAY_CHECK=$(supervisor_env_quote "$RELAY_CHECK"),RELAY_CONNECT_TIMEOUT=$(supervisor_env_quote "$RELAY_CONNECT_TIMEOUT"),RELAY_CHECK_TIMEOUT=$(supervisor_env_quote "$RELAY_CHECK_TIMEOUT"),GPU_MODE=$(supervisor_env_quote "$GPU_MODE"),CPU_THREADS=$(supervisor_env_quote "$CPU_THREADS"),PIN_ROUTE=$(supervisor_env_quote "$PIN_ROUTE"),TLS_INSECURE=$(supervisor_env_quote "$TLS_INSECURE"),AUTO_UPDATE=$(supervisor_env_quote "$AUTO_UPDATE"),ARK_URL=$(supervisor_env_quote "$ARK_URL"),ARK_EXTRA_ARGS=$(supervisor_env_quote "$ARK_EXTRA_ARGS"),POOL_WORKER=$(supervisor_env_quote "$POOL_WORKER")
 EOF_SUPERVISOR
 
   if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" pid >/dev/null 2>&1; then
@@ -1508,10 +1513,6 @@ cleanup() {
     wait "$BRIDGE_PID" 2>/dev/null || true
   fi
   BRIDGE_PID=""
-  if [[ -n "$TMP_HOSTS" && -f "$TMP_HOSTS" ]]; then
-    rm -f "$TMP_HOSTS" 2>/dev/null || true
-  fi
-  TMP_HOSTS=""
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -1520,26 +1521,12 @@ trap 'exit 143' TERM
 EFFECTIVE_POOL="$POOL_URL"
 TARGET_HOST=""
 TARGET_PORT=""
-UNSHARE_FLAGS=()
 
 if [[ "$MODE" == relay ]]; then
   TARGET_HOST="${RELAY_TARGET%:*}"
   TARGET_HOST="${TARGET_HOST#[}"
   TARGET_HOST="${TARGET_HOST%]}"
   TARGET_PORT="${RELAY_TARGET##*:}"
-
-  command -v unshare >/dev/null 2>&1 \
-    || die "'unshare' (util-linux) is required in relay mode for zero-OS-edit TLS SNI routing."
-
-  if [[ "$EUID" -eq 0 ]]; then
-    UNSHARE_FLAGS=(-m)
-  else
-    UNSHARE_FLAGS=(-r -m)
-  fi
-
-  if ! unshare "${UNSHARE_FLAGS[@]}" -- /bin/true 2>/dev/null; then
-    die "unshare ${UNSHARE_FLAGS[*]} is blocked by this kernel/container (AppArmor userns or seccomp). Run as root, grant CAP_SYS_ADMIN, or use --mode direct."
-  fi
 
   if [[ "$RELAY_CHECK" == 1 ]]; then
     log "Checking relay path: ${RELAY_URL} -> tls://${TARGET_HOST}:${TARGET_PORT} (worker-tls=${RELAY_WORKER_TLS})"
@@ -1580,12 +1567,7 @@ if [[ "$MODE" == relay ]]; then
     die 'Relay bridge startup failed.'
   fi
 
-  TMP_HOSTS="$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}-hosts-XXXXXX")"
-  chmod 0644 "$TMP_HOSTS"
-  [[ -r /etc/hosts ]] && cat /etc/hosts > "$TMP_HOSTS" || true
-  printf '\n127.0.0.1 %s\n' "$TARGET_HOST" >> "$TMP_HOSTS"
-
-  EFFECTIVE_POOL="tls://${TARGET_HOST}:${RELAY_LOCAL_PORT}"
+  EFFECTIVE_POOL="tls://127.0.0.1:${RELAY_LOCAL_PORT}"
 fi
 
 USER_SPEC="${ADDRESS}.${POOL_WORKER}"
@@ -1595,8 +1577,9 @@ MINER_ARGS=(
   -u "$USER_SPEC"
 )
 
-if [[ "$MODE" == relay && "$PIN_ROUTE" == 1 ]]; then
-  MINER_ARGS+=(--pin-route)
+if [[ "$MODE" == relay ]]; then
+  [[ "$PIN_ROUTE" == 1 ]] && MINER_ARGS+=(--pin-route)
+  [[ "$TLS_INSECURE" == 1 ]] && MINER_ARGS+=(--tls-insecure)
 fi
 
 if [[ "$GPU_MODE" == off ]]; then
@@ -1610,6 +1593,7 @@ fi
 
 [[ -n "$CPU_THREADS" ]] && MINER_ARGS+=(-t "$CPU_THREADS")
 [[ "$AUTO_UPDATE" == 0 ]] && MINER_ARGS+=(--no-auto-update)
+[[ "$CHECK_MINER" == 1 ]] && MINER_ARGS+=(--check-connection)
 
 if [[ -n "$ARK_EXTRA_ARGS" ]]; then
   read -r -a EXTRA_ARR <<< "$ARK_EXTRA_ARGS"
@@ -1619,7 +1603,7 @@ fi
 log "Starting ark (${APP_NAME})."
 if [[ "$MODE" == relay ]]; then
   log "Relay endpoint : ${RELAY_URL} -> ${TARGET_HOST}:${TARGET_PORT}"
-  log "Miner target   : ${EFFECTIVE_POOL} (scoped ${TARGET_HOST} -> 127.0.0.1)"
+  log "Miner target   : ${EFFECTIVE_POOL}"
   log "Bridge log     : ${BRIDGE_LOG}"
 else
   log "Direct target  : ${EFFECTIVE_POOL}"
@@ -1627,15 +1611,8 @@ fi
 log "Account        : ${USER_SPEC}"
 log "Command        : ${MINER} ${MINER_ARGS[*]}"
 
-if [[ "$MODE" == relay ]]; then
-  unshare "${UNSHARE_FLAGS[@]}" -- /bin/sh -c \
-    'mount --bind "$1" /etc/hosts && shift && exec "$@"' \
-    "${APP_NAME}-ns" "$TMP_HOSTS" "$MINER" "${MINER_ARGS[@]}" &
-  MINER_PID=$!
-else
-  "$MINER" "${MINER_ARGS[@]}" &
-  MINER_PID=$!
-fi
+"$MINER" "${MINER_ARGS[@]}" &
+MINER_PID=$!
 
 if [[ "$MODE" == relay ]]; then
   while kill -0 "$MINER_PID" 2>/dev/null; do
